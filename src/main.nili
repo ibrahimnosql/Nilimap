@@ -32,6 +32,7 @@ func usage() {
     print("      -t, --timeout <ms>                   Per-probe deadline in ms (default: 300)");
     print("      --adaptive                           Adapt timeout dynamically from measured SRTT");
     print("      --shards <n>                         Multi-shard epoll reactor count (0=auto)");
+    print("      --rate <pps>                         Token-bucket packet rate limit (0=unlimited)");
     print("      --tries <n> / --retries <n>          Total tries or extra retries");
     print("      -u, --ulimit <n>                     Raise soft RLIMIT_NOFILE up to hard limit");
     print("      --scan-order <serial|random>         Ascending or randomized port order");
@@ -42,13 +43,13 @@ func usage() {
     print("      -g, --greppable                      RustScan format: host -> [p1,p2,...]");
     print("      --accessible / --no-banner           Minimal output without header banner");
     print("      -c, --config <file>                  Load key=value defaults");
-    print("      --format <table|json|csv|md|grep|rustscan|html>");
+    print("      --format <table|json|csv|md|grep|rustscan|html|xml>");
     print("      --json / --out <file>");
     print("      -- <cmd/args...>                     Handoff open ports to nmap or custom command");
     print("  nilimap ping <host> <port> [--count <n>] [--interval <ms>] [--timeout <ms>]");
     print("  nilimap cidr <ipv4/prefix>");
     print("  nilimap watch <target> --ports <spec> [--interval <ms>] [--count <n>] [--timeout <ms>]");
-    print("  nilimap dns-wire <server> <domain> [--port <p>] [--type A|AAAA|TXT|MX|NS|CNAME] [--timeout <ms>]");
+    print("  nilimap dns-wire <server> <domain> [--port <p>] [--type A|AAAA|TXT|MX|NS|CNAME|PTR|SOA|SRV|CAA] [--timeout <ms>]");
     print("  nilimap dns <host>");
     print("  nilimap http <url> [--ca <file>] [--timeout <ms>]");
     print("  nilimap tls <host> <port> [--ca <file>] [--no-verify] [--timeout <ms>]");
@@ -152,7 +153,9 @@ func run_http() -> int {
     if st.server != "" { print(f"  Server : {st.server}"); }
     if st.content_type != "" { print(f"  Type   : {st.content_type}"); }
     if st.title != "" { print(f"  Title  : {st.title}"); }
+    if st.location != "" { print(f"  Redir  : {st.location}"); }
     if st.sec_headers != "" { print(f"  SecHdr : [{st.sec_headers}]"); }
+    if st.cookies != "" { print(f"  Cookies: {st.cookies}"); }
     if st.body_preview != "" { print(st.body_preview); }
     return 0;
 }
@@ -191,6 +194,7 @@ func run_tls() -> int {
     print(f"  Subject : {td.subject}");
     print(f"  Issuer  : {td.issuer}");
     if td.not_after != "" { print(f"  Expires : {td.not_after}"); }
+    if td.self_signed { print("  Note    : self-signed certificate"); }
     if td.weak_tls { print("  WARNING : deprecated TLS version negotiated!"); }
     return 0;
 }
@@ -243,7 +247,7 @@ func run_watch() -> int {
     cfg = scanner.ScanConfig {
         timeout_ms: timeout_ms, batch_size: 2048, retries: 0,
         grab_banner: false, http_probe: false, tls_probe: false,
-        open_only: true, ca_file: String.new(), family: i32(0), adaptive: true, shards: 0,
+        open_only: true, ca_file: String.new(), family: i32(0), adaptive: true, shards: 0, rate_pps: 0,
     };
     fast_poll.raise_fd_limit(8192);
     mut prev: Vec[String] = Vec.new();
@@ -332,6 +336,7 @@ func run_scan() -> int {
     mut accessible = false;
     mut adaptive = false;
     mut shards = 0;
+    mut rate_pps = 0;
     mut ca_file = String.new();
     mut config_file = String.new();
     mut family = i32(0);
@@ -364,6 +369,7 @@ func run_scan() -> int {
                             else if k == "open_only" { open_only = v == "true" || v == "1"; }
                             else if k == "adaptive" { adaptive = v == "true" || v == "1"; }
                             else if k == "shards" { if let Some(n) = parse_int(&v) { shards = n; } }
+                            else if k == "rate_pps" { if let Some(n) = parse_int(&v) { rate_pps = max(0, n); } }
                         }
                         None => {}
                     }
@@ -411,6 +417,9 @@ func run_scan() -> int {
             i += 2;
         } else if flag == "--shards" && i + 1 < arg_count() {
             if let Some(n) = parse_int(arg(i + 1)) { shards = max(0, n); }
+            i += 2;
+        } else if flag == "--rate" && i + 1 < arg_count() {
+            if let Some(n) = parse_int(arg(i + 1)) { rate_pps = max(0, n); }
             i += 2;
         } else if flag == "--adaptive" { adaptive = true; i += 1; }
         else if (flag == "-u" || flag == "--ulimit") && i + 1 < arg_count() {
@@ -484,7 +493,7 @@ func run_scan() -> int {
         timeout_ms: timeout_ms, batch_size: batch_size, retries: retries,
         grab_banner: grab_banner, http_probe: http_probe, tls_probe: tls_probe,
         open_only: open_only, ca_file: ca_file, family: family,
-        adaptive: adaptive, shards: shards,
+        adaptive: adaptive, shards: shards, rate_pps: rate_pps,
     };
     summary = scanner.scan_tcp(&hosts, &ports, &cfg);
 
@@ -495,6 +504,7 @@ func run_scan() -> int {
     else if fmt == "grep" { output = scanner.format_grep(&summary); }
     else if fmt == "rustscan" { output = scanner.format_rustscan_grep(&summary); }
     else if fmt == "html" { output = report.format_html(&summary); }
+    else if fmt == "xml" { output = report.format_xml(&summary); }
     else if fmt == "table" {
         if accessible {
             for r in summary.results { output.push(f"{r.host}:{r.port} {r.state} {r.service} {r.banner}\n"); }

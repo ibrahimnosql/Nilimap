@@ -61,6 +61,7 @@ pub struct TlsDetails {
     issuer: String,
     not_after: String,
     key_bits: int,
+    self_signed: bool,
     weak_tls: bool,
     rtt_ms: int,
     error: String,
@@ -152,7 +153,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
     if host == "" || host.contains("\0") {
         return TlsDetails {
             ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-            subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+            subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
             rtt_ms: 0, error: String.from("invalid host"),
         };
     }
@@ -162,7 +163,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
         if nili_net_resolve(name.as_ptr(), port, i32(0), i32(1), i32(0), ptr_to(resolved)) != 0 {
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: String.from("DNS resolution failed"),
             };
@@ -178,7 +179,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
         if code != 0 {
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: String.from("address conversion failed"),
             };
@@ -187,7 +188,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
         if fd < 0 {
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: String.from("socket creation failed"),
             };
@@ -196,7 +197,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
             nili_net_close(fd);
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: String.from("TCP connect failed"),
             };
@@ -207,7 +208,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
             nili_net_close(fd);
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: ssl_err_msg(),
             };
@@ -225,7 +226,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
                 nili_net_close(fd);
                 return TlsDetails {
                     ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                    subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                    subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                     rtt_ms: max(0, os.now_ms() - start),
                     error: ssl_err_msg(),
                 };
@@ -242,7 +243,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
             nili_net_close(fd);
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: ssl_err_msg(),
             };
@@ -281,7 +282,7 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
             nili_net_close(fd);
             return TlsDetails {
                 ok: false, verified: false, protocol: String.new(), cipher: String.new(),
-                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, weak_tls: false,
+                subject: String.new(), issuer: String.new(), not_after: String.new(), key_bits: 0, self_signed: false, weak_tls: false,
                 rtt_ms: max(0, os.now_ms() - start),
                 error: err_out,
             };
@@ -333,9 +334,10 @@ pub func inspect_tls(host: str, port: u16, ca_file: str, verify_peer: bool, time
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         nili_net_close(fd);
+        self_signed = subject != "" && subject == issuer;
         return TlsDetails {
             ok: true, verified: verify_peer, protocol: proto, cipher: cipher,
-            subject: subject, issuer: issuer, not_after: not_after, key_bits: key_bits, weak_tls: weak,
+            subject: subject, issuer: issuer, not_after: not_after, key_bits: key_bits, self_signed: self_signed, weak_tls: weak,
             rtt_ms: max(0, os.now_ms() - start), error: String.new(),
         };
     }
@@ -573,7 +575,8 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
         verify = ca_file != "";
         td = inspect_tls(host, port, ca_file, verify, min(timeout_ms, i32(800)));
         if td.ok {
-            tls_info = f"{td.protocol} {td.cipher} bits={td.key_bits} exp='{td.not_after}' subj={td.subject}";
+            ss_tag = if td.self_signed { " [self-signed]" } else { "" };
+            tls_info = f"{td.protocol} {td.cipher} bits={td.key_bits} exp='{td.not_after}'{ss_tag} subj={td.subject}";
             if banner == "" { banner = tls_info.clone(); }
             details = f"tls={td.protocol}/{td.cipher}/{td.key_bits}b";
         }
@@ -629,7 +632,9 @@ pub struct HttpStat {
     server: String,
     content_type: String,
     title: String,
+    location: String,
     sec_headers: String,
+    cookies: String,
     body_preview: String,
     error: String,
 }
@@ -637,7 +642,8 @@ pub struct HttpStat {
 func http_stat_err(msg: str) -> HttpStat {
     return HttpStat {
         ok: false, status: 0, dns_ms: 0, tcp_ms: 0, tls_ms: 0, ttfb_ms: 0, total_ms: 0, bytes: 0,
-        server: String.new(), content_type: String.new(), title: String.new(), sec_headers: String.new(),
+        server: String.new(), content_type: String.new(), title: String.new(), location: String.new(),
+        sec_headers: String.new(), cookies: String.new(),
         body_preview: String.new(), error: String.from(msg),
     };
 }
@@ -651,7 +657,9 @@ func parse_http_stat_buf(raw: &Vec[u8], dns_ms: int, tcp_ms: int, tls_ms: int, t
     mut status = 0;
     mut server = String.new();
     mut content_type = String.new();
+    mut location = String.new();
     mut sec: Vec[str] = Vec.new();
+    mut cookies_info: Vec[String] = Vec.new();
     mut head_part = full.clone();
     mut body_part = String.new();
     match full.find("\r\n\r\n") {
@@ -676,10 +684,30 @@ func parse_http_stat_buf(raw: &Vec[u8], dns_ms: int, tcp_ms: int, tls_ms: int, t
                 v = line.slice(colon + 1, len(line)).trim();
                 if k == "server" { server = v; }
                 else if k == "content-type" { content_type = v; }
+                else if k == "location" { location = v; }
                 else if k == "strict-transport-security" { sec.push("HSTS"); }
                 else if k == "content-security-policy" { sec.push("CSP"); }
                 else if k == "x-frame-options" { sec.push("XFO"); }
                 else if k == "x-content-type-options" { sec.push("XCTO"); }
+                else if k == "set-cookie" {
+                    low_v = lower_ascii(&v);
+                    mut cname = v.clone();
+                    match v.find("=") {
+                        Some(eq) => { cname = v.slice(0, eq).trim(); }
+                        None => {}
+                    }
+                    mut flags: Vec[str] = Vec.new();
+                    if low_v.contains("httponly") { flags.push("HttpOnly"); }
+                    if low_v.contains("secure") { flags.push("Secure"); }
+                    if low_v.contains("samesite") { flags.push("SameSite"); }
+                    mut fstr = f"{cname}(";
+                    for fi in 0..len(flags) {
+                        if fi > 0 { fstr.push(","); }
+                        fstr.push(flags[fi]);
+                    }
+                    fstr.push(")");
+                    cookies_info.push(fstr);
+                }
             }
             None => {}
         }
@@ -689,11 +717,17 @@ func parse_http_stat_buf(raw: &Vec[u8], dns_ms: int, tcp_ms: int, tls_ms: int, t
         if i > 0 { sec_str.push(","); }
         sec_str.push(sec[i]);
     }
+    mut cookie_str = String.new();
+    for i in 0..len(cookies_info) {
+        if i > 0 { cookie_str.push("; "); }
+        cookie_str.push(cookies_info[i]);
+    }
     title = extract_title(&body_part);
     preview = if len(body_part) > 200 { body_part.slice(0, 200) } else { body_part.clone() };
     return HttpStat {
         ok: true, status: status, dns_ms: dns_ms, tcp_ms: tcp_ms, tls_ms: tls_ms, ttfb_ms: ttfb_ms, total_ms: total_ms,
-        bytes: len(body_part), server: server, content_type: content_type, title: title, sec_headers: sec_str,
+        bytes: len(body_part), server: server, content_type: content_type, title: title, location: location,
+        sec_headers: sec_str, cookies: cookie_str,
         body_preview: preview, error: String.new(),
     };
 }

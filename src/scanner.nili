@@ -21,6 +21,7 @@ pub struct ScanConfig {
     family: i32, // 0=Any, 2=IPv4, 10=IPv6
     adaptive: bool,
     shards: int,
+    rate_pps: int,
 }
 
 pub struct PortResult {
@@ -237,7 +238,7 @@ pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> 
     };
 
     if shard_count <= 1 {
-        res = fast_poll.epoll_sliding_scan(&templates, &jobs, cfg.batch_size, cfg.timeout_ms, record_all, track_filt, cfg.adaptive);
+        res = fast_poll.epoll_sliding_scan(&templates, &jobs, cfg.batch_size, cfg.timeout_ms, record_all, track_filt, cfg.adaptive, cfg.rate_pps);
         open_jobs = res.open_jobs;
         open_rtts = res.open_rtts;
         closed_count = res.closed_count;
@@ -252,10 +253,11 @@ pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> 
             shard_jobs[idx % shard_count].push(jobs[idx]);
         }
         per_shard_win = max(64, cfg.batch_size / shard_count);
+        per_shard_rate = if cfg.rate_pps > 0 { max(1, cfg.rate_pps / shard_count) } else { 0 };
         mut shard_res: Vec[fast_poll.FastScanResult] = Vec.new();
         ikwid {
             shard_res = thread.map(shard_count, func(s: int) -> fast_poll.FastScanResult {
-                return fast_poll.epoll_sliding_scan(&templates, &shard_jobs[s], per_shard_win, cfg.timeout_ms, record_all, track_filt, cfg.adaptive);
+                return fast_poll.epoll_sliding_scan(&templates, &shard_jobs[s], per_shard_win, cfg.timeout_ms, record_all, track_filt, cfg.adaptive, per_shard_rate);
             });
         }
         if record_all {
@@ -293,7 +295,7 @@ pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> 
         mut pending = filtered_jobs;
         for _ in 0..cfg.retries {
             if len(pending) == 0 { break; }
-            rr = fast_poll.epoll_sliding_scan(&templates, &pending, cfg.batch_size, cfg.timeout_ms, false, true, cfg.adaptive);
+            rr = fast_poll.epoll_sliding_scan(&templates, &pending, cfg.batch_size, cfg.timeout_ms, false, true, cfg.adaptive, cfg.rate_pps);
             for k in 0..len(rr.open_jobs) {
                 open_jobs.push(rr.open_jobs[k]);
                 open_rtts.push(rr.open_rtts[k]);

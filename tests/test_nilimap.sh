@@ -218,6 +218,7 @@ printf '%s\n' "$tls_out" | grep -q "Cipher"
 printf '%s\n' "$tls_out" | grep -q "KeyBits : 2048"
 printf '%s\n' "$tls_out" | grep -q "Expires :"
 printf '%s\n' "$tls_out" | grep -q "CN=127.0.0.1"
+printf '%s\n' "$tls_out" | grep -q "self-signed certificate"
 
 # 8. UDP probe check.
 "$tmp/nilimap" udp 127.0.0.1 "$uport" --data ping-udp --timeout 1000 | grep -q "udp-pong"
@@ -310,5 +311,57 @@ assert by_p[p_my]["service"] == "mysql" and "MySQL 8.4.3-nilimap" in by_p[p_my][
 ' "$db_json" "$p_pg" "$p_my"
 kill "$dbpid" 2>/dev/null || true; wait "$dbpid" 2>/dev/null || true
 
+# 15. Nmap-compatible XML output (--format xml), --rate token bucket, and DNS PTR/SRV dissection.
+xml_out=$("$tmp/nilimap" scan 127.0.0.1 -p "$p_pg,$p_my" --rate 2000 --format xml)
+python3 -c '
+import sys, xml.etree.ElementTree as ET
+root = ET.fromstring(sys.argv[1])
+assert root.tag == "nmaprun" and root.attrib["scanner"] == "nilimap"
+ports = root.findall(".//port")
+assert len(ports) == 2, len(ports)
+' "$xml_out"
+
+python3 - "$tmp/dns2_port" <<'PY' &
+import socket, struct, sys, threading, time
+pfile = sys.argv[1]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+open(pfile, "w").write(f"{port}\n")
+def encode_name(name):
+    out = b""
+    for lbl in name.split("."):
+        b = lbl.encode()
+        out += bytes([len(b)]) + b
+    return out + b"\x00"
+deadline = time.time() + 5
+while time.time() < deadline:
+    try:
+        s.settimeout(0.5)
+        data, addr = s.recvfrom(512)
+        tid = data[:2]
+        q_end = data.index(b"\x00", 12) + 5
+        qtype = struct.unpack("!H", data[q_end-4:q_end-2])[0]
+        header = tid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        question = data[12:q_end]
+        if qtype == 12: # PTR
+            rd = encode_name("host.nilimap.local")
+        elif qtype == 33: # SRV
+            rd = struct.pack("!HHH", 10, 5, 443) + encode_name("api.nilimap.local")
+        else:
+            rd = b"\x7f\x00\x00\x01"
+        ans = b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, 60, len(rd)) + rd
+        s.sendto(header + question + ans, addr)
+    except Exception:
+        pass
+PY
+d2pid=$!
+tries=0
+while [ ! -s "$tmp/dns2_port" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+d2port=$(cat "$tmp/dns2_port")
+"$tmp/nilimap" dns-wire 127.0.0.1 1.0.0.127.in-addr.arpa --port "$d2port" --type PTR | grep -q "host.nilimap.local"
+"$tmp/nilimap" dns-wire 127.0.0.1 _https._tcp.nilimap.local --port "$d2port" --type SRV | grep -q "10 5 443 api.nilimap.local"
+kill "$d2pid" 2>/dev/null || true; wait "$d2pid" 2>/dev/null || true
+
 kill "$bpid" "$hpid" "$upid" "$tpid" 2>/dev/null || true; wait "$bpid" 2>/dev/null || true
-printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509, HTTP, SSH, MySQL, PostgreSQL, UDP, HTML/6 formats, ping, cidr, diff, protocol lab)\n'
+printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509 self-signed, HTTP, SSH, MySQL, PostgreSQL, UDP, 8 formats incl. HTML/XML, rate limit, DNS PTR/SRV, ping, cidr, diff, lab)\n'

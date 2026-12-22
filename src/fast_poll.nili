@@ -186,7 +186,7 @@ pub func resolve_template(host: str, want_family: i32) -> SockTemplate {
     }
 }
 
-pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], window_size: int, timeout_ms: i32, record_all: bool, track_filtered: bool, adaptive: bool) -> FastScanResult {
+pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], window_size: int, timeout_ms: i32, record_all: bool, track_filtered: bool, adaptive: bool, rate_pps: int) -> FastScanResult {
     total = len(jobs);
     mut open_jobs: Vec[ScanJob] = Vec.new();
     mut open_rtts: Vec[int] = Vec.new();
@@ -253,10 +253,22 @@ pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], 
         mut cur_valid = false;
         mut addr_ptr: *u8 = ptr_from(0);
         addr_ptr = ptr_to(base_addr[0]);
+        mut tokens_milli = if rate_pps > 0 { rate_pps } else { 0 };
+        mut last_refill = mono_ms();
+        max_tokens_milli = if rate_pps > 0 { max(rate_pps, 1000) } else { 0 };
 
         while next_job < total || in_flight > 0 {
-            // Refill sliding window up to cap_slots.
-            while next_job < total && len(free_slots) > 0 {
+            if rate_pps > 0 {
+                now_tok = mono_ms();
+                elapsed_tok = max(0, now_tok - last_refill);
+                if elapsed_tok > 0 {
+                    tokens_milli = min(max_tokens_milli, tokens_milli + elapsed_tok * rate_pps);
+                    last_refill = now_tok;
+                }
+            }
+            // Refill sliding window up to cap_slots (respecting optional token-bucket rate_pps).
+            while next_job < total && len(free_slots) > 0 && (rate_pps <= 0 || tokens_milli >= 1000) {
+                if rate_pps > 0 { tokens_milli -= 1000; }
                 j_idx = next_job;
                 next_job += 1;
                 job = jobs[j_idx];

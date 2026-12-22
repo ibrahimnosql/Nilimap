@@ -73,3 +73,30 @@ pub func format_html(summary: &scanner.ScanSummary) -> String {
     out.push("</body></html>\n");
     return out;
 }
+
+// Nmap-compatible XML output (-oX / --format xml).
+pub func format_xml(summary: &scanner.ScanSummary) -> String {
+    mut out = String.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push("<nmaprun scanner=\"nilimap\" args=\"nilimap scan\">\n");
+    for h in summary.targets {
+        he = html_escape(h);
+        out.push(f"  <host>\n    <status state=\"up\" reason=\"syn-ack\"/>\n    <address addr=\"{he}\" addrtype=\"ipv4\"/>\n    <ports>\n");
+        for r in summary.results {
+            if r.host != h { continue; }
+            se = html_escape(&r.state);
+            pe = html_escape(&r.proto);
+            svce = html_escape(&r.service);
+            mut extra = r.banner.clone();
+            if extra == "" { extra = r.tls_info.clone(); }
+            if extra == "" { extra = r.http_info.clone(); }
+            ee = html_escape(&extra);
+            out.push(f"      <port protocol=\"{pe}\" portid=\"{r.port}\"><state state=\"{se}\" reason=\"conn\"/><service name=\"{svce}\" extrainfo=\"{ee}\"/></port>\n");
+        }
+        out.push("    </ports>\n  </host>\n");
+    }
+    secs_whole = summary.elapsed_ms / 1000;
+    secs_ms = summary.elapsed_ms % 1000;
+    out.push(f"  <runstats><finished elapsed=\"{secs_whole}.{secs_ms}\" exit=\"success\"/><hosts up=\"{len(summary.targets)}\" down=\"0\" total=\"{len(summary.targets)}\"/></runstats>\n");
+    out.push("</nmaprun>\n");
+    return out;
+}

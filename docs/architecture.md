@@ -36,13 +36,14 @@ Only confirmed-open ports enter Phase 2, running concurrently across CPU cores v
 
 ## Reporting & Utilities
 
-- **`src/report.nili`**: Self-contained dark-mode HTML5 inventory report (`--format html`) with KPI cards, live search, and state filters.
+- **`src/report.nili`**: Self-contained dark-mode HTML5 inventory report (`--format html`) with KPI cards, live search, and state filters, plus Nmap-compatible XML (`--format xml`).
+- **`src/fast_poll.nili` token bucket**: Optional `--rate <pps>` millisecond token-bucket pacing (divided evenly across shards; zero overhead when `0`).
 - **`src/ping.nili`**: TCP handshake ping (`nilimap ping`) with packet loss, min/avg/p50/p95/max, jitter, and Unicode sparkline histogram.
 - **`src/cidr_calc.nili`**: IPv4 CIDR calculator (`nilimap cidr`) with netmask, wildcard, usable host range, and RFC scope classification.
 
 ## Native Protocol Education & Diagnostics
 
-- **`src/dns_wire.nili`**: Hand-written RFC 1035 binary DNS packet encoder/decoder supporting `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, and `0xC0` compression pointers.
+- **`src/dns_wire.nili`**: Hand-written RFC 1035 binary DNS packet encoder/decoder supporting `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`, and `0xC0` compression pointers.
 - **`src/lab.nili`**: Live loopback protocol demonstrations (`tcp`, `udp`, `http`, `ws`, `all`).
 - **`src/protocols.nili`**: Offline ASCII protocol guides (`learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]`).
 - **`src/diff.nili`**: JSON snapshot comparison (`diff baseline.json current.json`) and continuous drift monitoring (`watch`).

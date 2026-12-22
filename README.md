@@ -59,7 +59,7 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 | Native RFC 1035 binary DNS dissector (`dns-wire`) | ✅ | ❌ | via NSE |
 | Continuous drift monitor (`watch`) & JSON `diff` | ✅ | ❌ | `ndiff` (separate) |
 | Live loopback protocol lab & ASCII guides (`lab`/`learn`) | ✅ | ❌ | ❌ |
-| 7 output formats (`table`, `json`, `csv`, `md`, `grep`, `rustscan`, `html`) | ✅ | `greppable`/text | normal/XML/grep |
+| 8 output formats (`table`, `json`, `csv`, `md`, `grep`, `rustscan`, `html`, `xml`) | ✅ | `greppable`/text | normal/XML/grep |
 
 ## Live Protocol Dissector & Lab
 
@@ -80,6 +80,9 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 # RustScan greppable output & native argv handoff to nmap
 ./build/nilimap scan 127.0.0.1 --top 100 -g --no-banner
 ./build/nilimap scan 127.0.0.1 -p 22,80,443 -- -sV -Pn
+
+# Rate-limited scan & Nmap-compatible XML output (-oX)
+./build/nilimap scan 127.0.0.1 -p 22,80,443 --rate 2000 --format xml --out scan.xml
 
 # Interactive dark-mode HTML5 inventory report
 ./build/nilimap scan 127.0.0.1 -p 22,80,443,3306,5432 --banner --http-probe --tls-probe --format html --out report.html
@@ -110,7 +113,7 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 | `ping` | TCP handshake latency probe with packet loss %, min/avg/p50/p95/max, jitter, and Unicode sparkline (`▁▂▃▄▅▆▇█`) |
 | `cidr` | IPv4 CIDR / subnet calculator (network, broadcast, netmask, wildcard, usable range, RFC scope classification) |
 | `watch` | Periodic drift monitoring across a target & port spec |
-| `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`) |
+| `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`) |
 | `http` | `httpstat`-style HTTP timing breakdown + `<title>` + security headers |
 | `tls` | Deep OpenSSL TLS/X.509 inspection (`protocol`, `cipher`, `KeyBits`, `Expires`, CA/SNI verify) |
 | `udp` | Authorized UDP probe helper |
