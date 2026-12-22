@@ -59,14 +59,21 @@ func lab_udp() {
     print("=== LIVE LAB: UDP Connectionless Datagrams ===");
     using a = net.udp_bind("127.0.0.1", u16(0)).unwrap() {
         using b = net.udp_bind("127.0.0.1", u16(0)).unwrap() {
+            src = a.local_addr();
             dst = b.local_addr();
-            print(f"1. [A] BIND {a.local_addr().to_string()} | [B] BIND {dst.to_string()}");
-            msg = to_bytes("DGRAM-PKT");
-            n = a.send_to(&msg, &dst, i32(1000)).unwrap();
-            print(f"2. [A -> B] SENDTO {n} bytes: \"DGRAM-PKT\"");
-            pkt = b.recv_from(64, i32(1000)).unwrap();
-            print(f"3. [B] RECVFROM {len(pkt.data)} bytes from {pkt.from.to_string()}: \"{text.from_bytes(&pkt.data).unwrap()}\"");
-            print("4. Message boundary preserved in one discrete datagram.");
+            print(f"1. [A] BIND {src.to_string()} | [B] BIND {dst.to_string()}");
+            empty: Vec[u8] = Vec.new();
+            first_sent = a.send_to(&to_bytes("abcdef"), &dst, i32(1000)).unwrap();
+            empty_sent = a.send_to(&empty, &dst, i32(1000)).unwrap();
+            second_sent = a.send_to(&to_bytes("second"), &dst, i32(1000)).unwrap();
+            print(f"2. [A] SENDTO {first_sent}, {empty_sent}, {second_sent} bytes in separate datagrams");
+
+            first = b.recv_from(3, i32(1000)).unwrap();
+            print(f"3. [B] short RECVFROM {len(first.data)} bytes from {first.from.to_string()}: \"{text.from_bytes(&first.data).unwrap()}\"");
+            blank = b.recv_from(64, i32(1000)).unwrap();
+            print(f"4. [B] RECVFROM {len(blank.data)} bytes from {blank.from.to_string()} (empty datagram, not EOF)");
+            second = b.recv_from(64, i32(1000)).unwrap();
+            print(f"5. [B] next RECVFROM {len(second.data)} bytes from {second.from.to_string()}: \"{text.from_bytes(&second.data).unwrap()}\"");
         }
     }
 }

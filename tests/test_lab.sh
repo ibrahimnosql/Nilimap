@@ -18,7 +18,8 @@ NILI
 timeout 10 "$tmp/lesson" tcp > "$tmp/tcp.txt"
 timeout 10 "$tmp/lesson" http > "$tmp/wire.txt"
 timeout 10 "$tmp/lesson" ws > "$tmp/ws.txt"
-python3 - "$tmp/wire.txt" "$tmp/tcp.txt" "$tmp/ws.txt" <<'PY'
+timeout 10 "$tmp/lesson" udp > "$tmp/udp.txt"
+python3 - "$tmp/wire.txt" "$tmp/tcp.txt" "$tmp/ws.txt" "$tmp/udp.txt" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -63,4 +64,16 @@ assert exchange.strip().splitlines() == [
     b'7. [client] <- Close 1000',
 ], exchange
 print('Nilimap WebSocket lab: real 101 upgrade, echo, Pong and closing handshake')
+
+udp = Path(sys.argv[4]).read_text()
+bound = re.search(r'\[A\] BIND (127\.0\.0\.1:\d+) \| \[B\] BIND (127\.0\.0\.1:\d+)', udp)
+assert bound and bound[1] != bound[2], udp
+sender = bound[1]
+assert udp.splitlines()[2:] == [
+    '2. [A] SENDTO 6, 0, 6 bytes in separate datagrams',
+    f'3. [B] short RECVFROM 3 bytes from {sender}: "abc"',
+    f'4. [B] RECVFROM 0 bytes from {sender} (empty datagram, not EOF)',
+    f'5. [B] next RECVFROM 6 bytes from {sender}: "second"',
+], udp
+print('Nilimap UDP lab: a truncated datagram does not consume the empty or following datagram')
 PY
