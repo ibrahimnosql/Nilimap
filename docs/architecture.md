@@ -1,0 +1,41 @@
+# Nilimap Architecture
+
+Nilimap is a two-phase, native [Nili](https://github.com/ibrahimnosql/nili) network inventory CLI and protocol inspector built without external `curl` or C glue.
+
+```mermaid
+flowchart LR
+    Targets["Target & Port Parser\n(src/targets.nili)"] --> Reactor["Multi-Shard O(1) epoll Reactor\n(src/fast_poll.nili)"]
+    Reactor -->|"Open (host, port) + RTT"| Inspector["Phase 2 Deep Inspector\n(src/probes.nili)"]
+    Inspector -->|"TLS / X.509"| OpenSSL["libssl / libcrypto"]
+    Inspector -->|"HTTP + httpstat"| HTTP["DNS / TCP / TLS / TTFB / Total"]
+    Inspector -->|"Banners & Probes"| Services["SSH / SMTP / FTP / Redis / Memcached"]
+    Inspector --> Format["6 Output Formats\n(table, json, csv, md, grep, rustscan)"]
+```
+
+## Phase 1: Multi-Shard O(1) Linux `epoll` Reactor (`src/fast_poll.nili`)
+
+Instead of blocking threads or hitting `poll()`'s `O(N)` kernel scan barrier per batch, Nilimap drives a **sliding-window `epoll` reactor**:
+
+- **Auto sharding**: Splits jobs (`>= 1024`) across up to **8 shards** via `std.thread.each` with disjoint per-shard result vectors (zero locks on the hot path).
+- **Direct IPv4 fast path**: Builds `sockaddr_in` directly in memory for dotted-quad IPv4 literals, avoiding `getaddrinfo` overhead.
+- **Sliding window**: Keeps up to `batch_size` nonblocking TCP `connect()` sockets in flight simultaneously. As soon as one fd completes (`EPOLLOUT`/`EPOLLERR`/`EPOLLHUP`), it immediately closes it and launches the next `(host, port)` job.
+- **Interleaved target queue**: Round-robins across hosts per port so large CIDR sweeps do not hammer a single host sequentially.
+- **Auto `RLIMIT_NOFILE` scaling**: Raises the soft file-descriptor limit automatically (e.g. `8192+`) when allowed by the kernel hard limit.
+- **Adaptive SRTT timeouts (`--adaptive`)**: Tracks smoothed RTT across completed connections to tighten or relax timeouts dynamically.
+- **Zero fd leaks**: Every fd is tracked and closed immediately on completion, error, or timeout.
+
+## Phase 2: Deep Protocol & X.509 Inspection (`src/probes.nili`)
+
+Only confirmed-open ports enter Phase 2:
+
+- **Passive banner grabbing**: SSH, SMTP, FTP, IMAP, POP3, MySQL, VNC.
+- **Active protocol probes**: Redis (`PING`), Memcached (`version`), HTTP/HTTPS.
+- **OpenSSL TLS / X.509**: Protocol version, cipher suite, public key size (`EVP_PKEY_get_bits`), expiry timestamp (`X509_get0_notAfter` / `ASN1_TIME_print`), Subject, Issuer, weak TLS warning, and optional CA/SNI verification.
+- **`httpstat`-style timing breakdown**: Measures `DNS`, `TCP`, `TLS`, `TTFB`, and `Total` milliseconds plus `<title>`, `Server`, `X-Powered-By`, and security headers (`HSTS`, `CSP`, `XFO`, `XCTO`).
+
+## Native Protocol Education & Diagnostics
+
+- **`src/dns_wire.nili`**: Hand-written RFC 1035 binary DNS packet encoder/decoder supporting `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, and `0xC0` compression pointers.
+- **`src/lab.nili`**: Live loopback protocol demonstrations (`tcp`, `udp`, `http`, `ws`, `all`).
+- **`src/protocols.nili`**: Offline ASCII protocol guides (`learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]`).
+- **`src/diff.nili`**: JSON snapshot comparison (`diff baseline.json current.json`) and continuous drift monitoring (`watch`).

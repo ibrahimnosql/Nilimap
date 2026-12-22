@@ -4,7 +4,9 @@
 
 Compiled with `-O3` over a **Multi-Shard O(1) Linux `epoll` Sliding-Window Reactor** with direct IPv4 fast path, automatic `RLIMIT_NOFILE` scaling, and optional SRTT adaptive timeouts. Zero external `curl`, zero C glue.
 
-> **Authorized Use Notice**: Nilimap is intended strictly for your own hosts, loopback interfaces, and explicitly authorized lab networks.
+> **Authorized Use Notice**: Nilimap is intended strictly for your own hosts, loopback interfaces, and explicitly authorized lab networks. It does not include exploit, evasion, or spoofing features.
+
+![Nilimap Deep Scan, X.509 & httpstat](assets/nilimap-scan.png)
 
 ## Observed Local Benchmarks (Linux x86-64 loopback, `-O3`)
 
@@ -12,7 +14,7 @@ Compiled with `-O3` over a **Multi-Shard O(1) Linux `epoll` Sliding-Window React
 
 | Tool | Time | Throughput |
 | --- | ---: | ---: |
-| **nilimap (default multi-shard `epoll`)** | **134 ms** | **~489,067 p/s** |
+| **nilimap (default multi-shard `epoll`)** | **120–137 ms** | **~478,000–546,125 p/s** |
 | **nilimap (`--shards 4 -b 4096`)** | **215 ms** | **~304,813 p/s** |
 | **nilimap (`--shards 1 -b 2048`)** | 537 ms | ~122,039 p/s |
 | nmap (`-T4 -Pn -n`) | 562 ms | ~116,610 p/s |
@@ -22,32 +24,88 @@ Compiled with `-O3` over a **Multi-Shard O(1) Linux `epoll` Sliding-Window React
 
 | Tool | Time | Throughput | Accuracy | Missed / Extra |
 | --- | ---: | ---: | --- | --- |
-| **nilimap (serial)** | **53 ms** | **~94,339 p/s** | 15/15 | 0 / 0 |
-| **nilimap (random)** | **53 ms** | **~94,339 p/s** | 15/15 | 0 / 0 |
-| nmap (`-T4 -Pn -n`) | 64 ms | ~78,125 p/s | 15/15 | 0 / 0 |
-| rustscan (`-b 2048 -t 250`) | 169 ms | ~29,585 p/s | 15/15 | 0 / 0 |
+| **nilimap (serial)** | **41 ms** | **121,951 p/s** | 15/15 | 0 / 0 |
+| **nilimap (random)** | **60 ms** | **83,333 p/s** | 15/15 | 0 / 0 |
+| nmap (`-T4 -Pn -n`) | 64 ms | 78,125 p/s | 15/15 | 0 / 0 |
+| rustscan (`-b 2048 -t 250`) | 170 ms | 29,411 p/s | 15/15 | 0 / 0 |
 
 *(Loopback measurements only; real LAN/WAN speed depends on RTT, packet loss, and firewall rate limits.)*
 
-## Features & Architecture
+![Nilimap Benchmark vs Nmap & RustScan](assets/nilimap-bench.png)
 
-- **Multi-Shard O(1) Linux `epoll` Reactor** (`src/fast_poll.nili`): auto-scales across CPU cores (up to 8 shards for >=1024 jobs), interleaved multi-host `(port, host)` queue, direct IPv4 `sockaddr_in` fast path, auto `RLIMIT_NOFILE` raising, optional `--adaptive` SRTT timeout tuning, zero fd leaks.
-- **Deep Open-Port Inspection** (`src/probes.nili`):
-  - Passive banners (SSH, SMTP, FTP, IMAP, POP3, MySQL, VNC) & active probes (Redis `PING`, Memcached `version`)
-  - **Deep OpenSSL TLS / X.509**: protocol version, cipher suite, public key bits (`EVP_PKEY_get_bits`), expiry date (`notAfter`), Subject, Issuer, weak TLS warning, optional CA/SNI verification
-  - **Deep HTTP + `httpstat` timing breakdown**: `DNS` / `TCP` / `TLS` / `TTFB` / `Total` ms, `Server`, `X-Powered-By`, HTML `<title>`, and security headers (`HSTS`, `CSP`, `XFO`, `XCTO`)
-- **Native RFC 1035 Binary DNS Dissector** (`src/dns_wire.nili`): `nilimap dns-wire <server> <domain> [--port <p>] [--type A|AAAA|TXT|MX|NS|CNAME]`
-- **Continuous Drift Monitor** (`watch`): `nilimap watch <target> --ports <spec> [--interval <ms>] [--count <n>]`
-- **Live Loopback Protocol Lab** (`src/lab.nili`): `nilimap lab [tcp|udp|http|ws|all]`
-- **Full RustScan CLI Parity**: `-a`, `-p`, `-r`, `--top`, `-e`, `-x`, `-b`, `-t`, `--tries`, `-u`, `--scan-order serial|random`, `-g`, `--accessible`, `-c <config>`, `-- <cmd...>`, `--profile fast|balanced|thorough`, `--adaptive`, `--shards`.
-- **6 Output Formats**: `table`, `json`, `csv`, `md`, `grep` (Nmap `-oG`), `rustscan` (`-g`).
-- **Inventory Drift Diff**: `nilimap diff baseline.json current.json`.
-- **Protocol Lab Guides**: `nilimap learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]`.
+## Nilimap vs RustScan vs Nmap
+
+| Capability | Nilimap | RustScan | Nmap |
+| --- | :---: | :---: | :---: |
+| Multi-shard O(1) `epoll` sliding window | ✅ | ❌ (`async` single pool) | ❌ (`select`/`poll`) |
+| RustScan CLI & `-g` / `--` handoff parity | ✅ | ✅ | N/A |
+| Adaptive SRTT timeout (`--adaptive`) | ✅ | ❌ | ✅ |
+| OpenSSL X.509 (`KeyBits`, `Expires`, Subject/Issuer) | ✅ | ❌ | via NSE |
+| Built-in `httpstat` timing (`DNS/TCP/TLS/TTFB/Total`) | ✅ | ❌ | ❌ |
+| Native RFC 1035 binary DNS dissector (`dns-wire`) | ✅ | ❌ | via NSE |
+| Continuous drift monitor (`watch`) & JSON `diff` | ✅ | ❌ | `ndiff` (separate) |
+| Live loopback protocol lab & ASCII guides (`lab`/`learn`) | ✅ | ❌ | ❌ |
+| 6 output formats (`table`, `json`, `csv`, `md`, `grep`, `rustscan`) | ✅ | `greppable`/text | normal/XML/grep |
+
+## Live Protocol Dissector & Lab
+
+![Nilimap RFC 1035 DNS Dissector & Live Lab](assets/nilimap-protocol-lab.png)
+
+## Quickstart & CLI Reference
+
+```sh
+# Fast 65k-port loopback inventory
+./build/nilimap scan 127.0.0.1 -r 1-65535 --open-only
+
+# Deep inspection with banners, HTTP timing/security headers, and TLS X.509
+./build/nilimap scan 127.0.0.1 -p 22,80,443 --banner --http-probe --tls-probe --open-only
+
+# Using a sample config file
+./build/nilimap scan -c examples/nilimap.conf -a 127.0.0.1 -p 22,80,443,8080
+
+# RustScan greppable output & native argv handoff to nmap
+./build/nilimap scan 127.0.0.1 --top 100 -g --no-banner
+./build/nilimap scan 127.0.0.1 -p 22,80,443 -- -sV -Pn
+
+# Continuous drift monitor & JSON baseline diff
+./build/nilimap watch 127.0.0.1 --ports 22,80,443 --interval 2000 --count 5
+./build/nilimap diff baseline.json current.json
+
+# Protocol tools & interactive learning
+./build/nilimap dns-wire 127.0.0.1 example.com --port 5353 --type A
+./build/nilimap http http://127.0.0.1:8080/
+./build/nilimap tls 127.0.0.1 8443 --no-verify
+./build/nilimap lab all
+./build/nilimap learn poll
+```
+
+### Subcommands
+
+| Subcommand | Purpose |
+| --- | --- |
+| `scan` *(aliases: `inspect`, `rustscan`)* | Multi-shard `epoll` port scanner + Phase 2 deep inspector + `--` handoff |
+| `watch` | Periodic drift monitoring across a target & port spec |
+| `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`) |
+| `http` | `httpstat`-style HTTP timing breakdown + `<title>` + security headers |
+| `tls` | Deep OpenSSL TLS/X.509 inspection (`protocol`, `cipher`, `KeyBits`, `Expires`, CA/SNI verify) |
+| `udp` | Authorized UDP probe helper |
+| `dns` | Hostname resolver |
+| `diff` | Compare two JSON scan snapshots (`added` / `removed` / `changed`) |
+| `lab` | Live loopback protocol demos (`tcp`, `udp`, `http`, `ws`, `all`) |
+| `learn` | Offline ASCII protocol guides (`tcp`, `udp`, `dns`, `http`, `tls`, `ws`, `cidr`, `poll`, `all`) |
+
+### Configuration File
+
+See [`examples/nilimap.conf`](examples/nilimap.conf) for an annotated `key = value` config (`batch_size`, `timeout_ms`, `tries`, `scan_order`, `profile`, `shards`, `adaptive`, `format`).
+
+## Architecture
+
+See [`docs/architecture.md`](docs/architecture.md) for the multi-shard `epoll` sliding-window reactor, SRTT adaptive timeout design, two-phase deep inspection pipeline, and RFC 1035 DNS wire dissector.
 
 ## Build, Test & Benchmark
 
 ```sh
-make build
-make test
-make bench
+make build   # compiles build/nilimap with -O3
+make test    # full functional test suite (scan, TLS, httpstat, DNS wire, watch, diff, lab)
+make bench   # head-to-head 5,000-port benchmark vs nmap & rustscan
 ```
