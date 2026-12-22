@@ -363,5 +363,61 @@ d2port=$(cat "$tmp/dns2_port")
 "$tmp/nilimap" dns-wire 127.0.0.1 _https._tcp.nilimap.local --port "$d2port" --type SRV | grep -q "10 5 443 api.nilimap.local"
 kill "$d2pid" 2>/dev/null || true; wait "$d2pid" 2>/dev/null || true
 
+# 16. HTTP security auditor (redirect chain, headers, cookie flags, security.txt, Grade A+).
+python3 - "$tmp/audit_port" <<'PY' &
+import http.server, sys, time
+pfile = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/old":
+            self.send_response(302)
+            self.send_header("Location", "/final")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        elif self.path == "/final":
+            body = b"<html><title>AuditOK</title></html>"
+            self.send_response(200)
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.send_header("Content-Security-Policy", "default-src 'self'")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Set-Cookie", "sid=abc; HttpOnly; Secure; SameSite=Lax")
+            self.send_header("Server", "AkisAudit/1.0")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/.well-known/security.txt":
+            body = b"Contact: mailto:sec@example.com\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(pfile, "w").write(f"{srv.server_address[1]}\n")
+srv.timeout = 0.5
+end = time.time() + 5
+while time.time() < end:
+    srv.handle_request()
+PY
+apid=$!
+tries=0
+while [ ! -s "$tmp/audit_port" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+aport=$(cat "$tmp/audit_port")
+audit_out=$("$tmp/nilimap" audit "http://127.0.0.1:$aport/old" --timeout 2000)
+printf '%s\n' "$audit_out" | grep -q "\[hop 0\] 302"
+printf '%s\n' "$audit_out" | grep -q "\[hop 1\] 200"
+printf '%s\n' "$audit_out" | grep -q "/.well-known/security.txt present"
+printf '%s\n' "$audit_out" | grep -q "Grade: A+"
+kill "$apid" 2>/dev/null || true; wait "$apid" 2>/dev/null || true
+
 kill "$bpid" "$hpid" "$upid" "$tpid" 2>/dev/null || true; wait "$bpid" 2>/dev/null || true
-printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509 self-signed, HTTP, SSH, MySQL, PostgreSQL, UDP, 8 formats incl. HTML/XML, rate limit, DNS PTR/SRV, ping, cidr, diff, lab)\n'
+printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509 self-signed, HTTP audit Grade A+, SSH, MySQL, PostgreSQL, UDP, 8 formats incl. HTML/XML, rate limit, DNS PTR/SRV, ping, cidr, diff, lab)\n'

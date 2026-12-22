@@ -527,6 +527,35 @@ func probe_postgres_ssl(host: str, port: u16, timeout_ms: i32) -> String {
     return String.new();
 }
 
+func probe_redis_version(host: str, port: u16, timeout_ms: i32) -> String {
+    ping = probe_text_cmd(host, port, "PING\r\n", timeout_ms);
+    if !ping.contains("PONG") { return ping; }
+    match net.tcp_connect_timeout(host, port, timeout_ms) {
+        Ok(stream) => {
+            using s = stream {
+                cmd = "INFO server\r\n";
+                mut wire: Vec[u8] = Vec.new();
+                for b in cmd.bytes() { wire.push(b); }
+                if let Ok(_) = s.write_all(&wire, timeout_ms) {
+                    if let Ok(raw) = s.read_timeout(1024, timeout_ms) {
+                        if let Ok(info) = text.from_bytes(&raw) {
+                            for raw_line in info.split("\n") {
+                                line = raw_line.trim();
+                                if line.starts_with("redis_version:") {
+                                    ver = line.slice(14, len(line)).trim();
+                                    if ver != "" { return f"Redis {ver} (+PONG)"; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from("Redis (+PONG)");
+}
+
 pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: bool, http_probe: bool, tls_probe: bool, ca_file: str) -> DeepInfo {
     mut banner = String.new();
     mut tls_info = String.new();
@@ -560,7 +589,11 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
     }
 
     if banner == "" && p == 6379 {
-        banner = probe_text_cmd(host, port, "PING\r\n", min(timeout_ms, i32(250)));
+        rv = probe_redis_version(host, port, min(timeout_ms, i32(250)));
+        if rv != "" {
+            banner = rv;
+            if banner.starts_with("Redis") { detected_service = String.from("redis"); }
+        }
     } else if banner == "" && p == 11211 {
         banner = probe_text_cmd(host, port, "version\r\n", min(timeout_ms, i32(250)));
     } else if banner == "" && (p == 5432 || p == 5433) {
@@ -605,6 +638,9 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
         }
     }
 
+    if detected_service == "" && banner.starts_with("AMQP") {
+        detected_service = String.from("amqp");
+    }
     mut service = if detected_service != "" { detected_service } else { protocols.identify_banner(port, &banner) };
     if http_info != "" && (service == "unknown" || service == "http-alt" || service == "dev-http") {
         service = String.from("http");

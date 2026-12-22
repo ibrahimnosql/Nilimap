@@ -67,9 +67,20 @@ func lab_http() {
                 http.write_chunk(&server, &c1, i32(1000)).unwrap();
                 http.write_chunk(&server, &c2, i32(1000)).unwrap();
                 http.write_chunked_end(&server, i32(1000)).unwrap();
-                print("3. [server] -> Transfer-Encoding: chunked (6\\r\\nhello-\\r\\n7\\r\\nchunked\\r\\n0\\r\\n\\r\\n)");
-                raw_resp = client.read_timeout(512, i32(1000)).unwrap();
-                print(f"4. [client] <- received {len(raw_resp)} raw wire bytes");
+                server.shutdown_write().unwrap();
+                print("3. [server] finished the chunked response and closed its write side");
+                mut response: Vec[u8] = Vec.new();
+                mut reads = 0;
+                // Deliberately use a small read size. TCP does not preserve write or chunk boundaries.
+                while true {
+                    piece = client.read_timeout(5, i32(1000)).unwrap();
+                    if len(piece) == 0 { break; }
+                    reads += 1;
+                    for b in piece { response.push(b); }
+                }
+                print(f"4. [client] <- {len(response)} wire bytes across {reads} reads, then EOF");
+                print("5. [client] actual response:");
+                print(text.from_bytes(&response).unwrap());
             }
         }
     }

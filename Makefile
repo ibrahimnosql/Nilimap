@@ -1,6 +1,6 @@
 NILI ?= /home/ibrahim/opensource/nili/build/nili
 
-.PHONY: build test bench clean
+.PHONY: build test test-lab bench clean
 
 build:
 	mkdir -p build
@@ -8,6 +8,9 @@ build:
 
 test:
 	sh tests/test_nilimap.sh $(NILI)
+
+test-lab:
+	sh tests/test_lab.sh "$(NILI)"
 
 bench: build
 	sh tests/bench_vs_tools.sh $(NILI)

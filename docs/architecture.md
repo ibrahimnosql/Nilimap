@@ -40,6 +40,7 @@ Only confirmed-open ports enter Phase 2, running concurrently across CPU cores v
 - **`src/fast_poll.nili` token bucket**: Optional `--rate <pps>` millisecond token-bucket pacing (divided evenly across shards; zero overhead when `0`).
 - **`src/ping.nili`**: TCP handshake ping (`nilimap ping`) with packet loss, min/avg/p50/p95/max, jitter, and Unicode sparkline histogram.
 - **`src/cidr_calc.nili`**: IPv4 CIDR calculator (`nilimap cidr`) with netmask, wildcard, usable host range, and RFC scope classification.
+- **`src/audit.nili`**: HTTP/HTTPS security posture auditor (`nilimap audit`) following redirect chains, checking HSTS/CSP/XFO/XCTO, cookie hardening flags, `/.well-known/security.txt`, `/robots.txt`, and computing an `A+`..`F` score.
 
 ## Native Protocol Education & Diagnostics
 

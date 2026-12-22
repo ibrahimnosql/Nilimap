@@ -1,0 +1,122 @@
+// Nilimap HTTP/HTTPS security posture auditor.
+// Follows redirect chains, checks security headers, cookie flags,
+// /.well-known/security.txt, and /robots.txt, then computes a letter grade.
+import probes;
+
+func url_origin(url: str) -> String {
+    mut scheme_end = 0;
+    if url.starts_with("https://") { scheme_end = 8; }
+    else if url.starts_with("http://") { scheme_end = 7; }
+    else { return String.new(); }
+    rest = url.slice(scheme_end, len(url));
+    match rest.find("/") {
+        Some(slash) => { return url.slice(0, scheme_end + slash); }
+        None => { return String.from(url); }
+    }
+}
+
+func resolve_redirect(current_url: str, location: str) -> String {
+    loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc;
+    }
+    origin = url_origin(current_url);
+    if origin == "" { return loc; }
+    if loc.starts_with("/") {
+        return f"{origin}{loc}";
+    }
+    return f"{origin}/{loc}";
+}
+
+func is_redirect(status: int) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+func grade_for(score: int) -> str {
+    if score >= 90 { return "A+"; }
+    if score >= 75 { return "A"; }
+    if score >= 60 { return "B"; }
+    if score >= 45 { return "C"; }
+    if score >= 30 { return "D"; }
+    return "F";
+}
+
+pub func run_audit(start_url: str, ca_file: str, timeout_ms: i32) -> int {
+    print(f"Security Audit: {start_url}");
+    mut cur_url = String.from(start_url);
+    mut hops = 0;
+    mut final_st = probes.http_stat(&cur_url, ca_file, timeout_ms);
+
+    if !final_st.ok {
+        print(f"  ERROR: {final_st.error}");
+        return 1;
+    }
+
+    print(f"  [hop 0] {final_st.status} {cur_url} ({final_st.total_ms}ms)");
+    while hops < 5 && is_redirect(final_st.status) && final_st.location != "" {
+        hops += 1;
+        next_url = resolve_redirect(&cur_url, &final_st.location);
+        cur_url = next_url.clone();
+        final_st = probes.http_stat(&cur_url, ca_file, timeout_ms);
+        if !final_st.ok {
+            print(f"  [hop {hops}] ERROR fetching {cur_url}: {final_st.error}");
+            return 1;
+        }
+        print(f"  [hop {hops}] {final_st.status} {cur_url} ({final_st.total_ms}ms)");
+    }
+
+    mut score = 0;
+    has_hsts = final_st.sec_headers.contains("HSTS");
+    has_csp = final_st.sec_headers.contains("CSP");
+    has_xfo = final_st.sec_headers.contains("XFO");
+    has_xcto = final_st.sec_headers.contains("XCTO");
+
+    print("  --- Security Headers ---");
+    if has_hsts { score += 20; print("  [OK]   Strict-Transport-Security (HSTS) (+20)"); }
+    else { print("  [MISS] Strict-Transport-Security (HSTS)"); }
+    if has_csp { score += 20; print("  [OK]   Content-Security-Policy (CSP) (+20)"); }
+    else { print("  [MISS] Content-Security-Policy (CSP)"); }
+    if has_xfo { score += 15; print("  [OK]   X-Frame-Options (XFO) (+15)"); }
+    else { print("  [MISS] X-Frame-Options (XFO)"); }
+    if has_xcto { score += 15; print("  [OK]   X-Content-Type-Options (XCTO) (+15)"); }
+    else { print("  [MISS] X-Content-Type-Options (XCTO)"); }
+
+    print("  --- Cookies ---");
+    if final_st.cookies == "" {
+        score += 10;
+        print("  [OK]   No cookies set (+10)");
+    } else {
+        print(f"  [INFO] Set-Cookie: {final_st.cookies}");
+        if final_st.cookies.contains("HttpOnly") && final_st.cookies.contains("Secure") && final_st.cookies.contains("SameSite") {
+            score += 15;
+            print("  [OK]   All cookies include HttpOnly, Secure, SameSite (+15)");
+        } else {
+            score += 5;
+            print("  [WARN] Some cookie hardening flags missing (+5)");
+        }
+    }
+
+    origin = url_origin(&cur_url);
+    print("  --- Discovery Files ---");
+    if origin != "" {
+        sec_txt = probes.http_stat(f"{origin}/.well-known/security.txt", ca_file, timeout_ms);
+        if sec_txt.ok && sec_txt.status == 200 {
+            score += 10;
+            print("  [OK]   /.well-known/security.txt present (+10)");
+        } else {
+            print("  [MISS] /.well-known/security.txt");
+        }
+        robots = probes.http_stat(f"{origin}/robots.txt", ca_file, timeout_ms);
+        if robots.ok && robots.status == 200 {
+            score += 5;
+            print("  [OK]   /robots.txt present (+5)");
+        } else {
+            print("  [INFO] /robots.txt not found");
+        }
+    }
+
+    if score > 100 { score = 100; }
+    if final_st.server != "" { print(f"  Server : {final_st.server}"); }
+    print(f"  Score  : {score}/100  Grade: {grade_for(score)}");
+    return 0;
+}

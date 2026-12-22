@@ -65,6 +65,11 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 
 ![Nilimap RFC 1035 DNS Dissector & Live Lab](assets/nilimap-protocol-lab.png)
 
+`./build/nilimap lab http` uses an ephemeral loopback listener and prints the actual
+chunked HTTP response. It intentionally reads at most five bytes at a time to show
+that TCP read boundaries need not match HTTP chunk boundaries. `make test-lab`
+checks the wire output without running an inventory scan.
+
 ## Quickstart & CLI Reference
 
 ```sh
@@ -97,6 +102,9 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 ./build/nilimap watch 127.0.0.1 --ports 22,80,443 --interval 2000 --count 5
 ./build/nilimap diff baseline.json current.json
 
+# HTTP security posture audit (redirects, headers, cookies, security.txt, grade)
+./build/nilimap audit https://example.com
+
 # Protocol tools & interactive learning
 ./build/nilimap dns-wire 127.0.0.1 example.com --port 5353 --type A
 ./build/nilimap http http://127.0.0.1:8080/
@@ -114,6 +122,7 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 | `cidr` | IPv4 CIDR / subnet calculator (network, broadcast, netmask, wildcard, usable range, RFC scope classification) |
 | `watch` | Periodic drift monitoring across a target & port spec |
 | `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`) |
+| `audit` | HTTP/HTTPS security posture auditor (redirect chain, HSTS/CSP/XFO/XCTO, cookie flags, `security.txt`/`robots.txt`, grade `A+`..`F`) |
 | `http` | `httpstat`-style HTTP timing breakdown + `<title>` + security headers |
 | `tls` | Deep OpenSSL TLS/X.509 inspection (`protocol`, `cipher`, `KeyBits`, `Expires`, CA/SNI verify) |
 | `udp` | Authorized UDP probe helper |

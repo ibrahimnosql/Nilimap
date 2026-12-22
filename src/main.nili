@@ -12,6 +12,7 @@ import diff;
 import report;
 import ping;
 import cidr_calc;
+import audit;
 
 extern func usleep(usec: u32) -> i32;
 
@@ -51,6 +52,7 @@ func usage() {
     print("  nilimap watch <target> --ports <spec> [--interval <ms>] [--count <n>] [--timeout <ms>]");
     print("  nilimap dns-wire <server> <domain> [--port <p>] [--type A|AAAA|TXT|MX|NS|CNAME|PTR|SOA|SRV|CAA] [--timeout <ms>]");
     print("  nilimap dns <host>");
+    print("  nilimap audit <url> [--ca <file>] [--timeout <ms>]");
     print("  nilimap http <url> [--ca <file>] [--timeout <ms>]");
     print("  nilimap tls <host> <port> [--ca <file>] [--no-verify] [--timeout <ms>]");
     print("  nilimap udp <host> <port> [--data <text>] [--timeout <ms>]");
@@ -130,6 +132,23 @@ func run_dns_wire() -> int {
         print(f"  {a.name}  {a.ttl}  IN  {a.rtype}  {a.rdata}");
     }
     return 0;
+}
+
+func run_audit() -> int {
+    if arg_count() < 3 { os.eprint("error: audit requires <url>"); return 1; }
+    url = arg(2);
+    mut ca_file = String.new();
+    mut timeout_ms = i32(5000);
+    mut i = 3;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--ca" && i + 1 < arg_count() { ca_file = arg(i + 1); i += 2; }
+        else if flag == "--timeout" && i + 1 < arg_count() {
+            if let Some(ms) = parse_int(arg(i + 1)) { timeout_ms = i32(ms); }
+            i += 2;
+        } else { os.eprint(f"error: unknown audit option '{flag}'"); return 1; }
+    }
+    return audit.run_audit(&url, &ca_file, timeout_ms);
 }
 
 func run_http() -> int {
@@ -541,6 +560,7 @@ func main() -> int {
         return run_dns(arg(2));
     }
     if cmd == "dns-wire" { return run_dns_wire(); }
+    if cmd == "audit" { return run_audit(); }
     if cmd == "http" { return run_http(); }
     if cmd == "tls" { return run_tls(); }
     if cmd == "udp" { return run_udp(); }
