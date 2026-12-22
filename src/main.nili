@@ -9,6 +9,9 @@ import scanner;
 import dns_wire;
 import lab;
 import diff;
+import report;
+import ping;
+import cidr_calc;
 
 extern func usleep(usec: u32) -> i32;
 
@@ -39,9 +42,11 @@ func usage() {
     print("      -g, --greppable                      RustScan format: host -> [p1,p2,...]");
     print("      --accessible / --no-banner           Minimal output without header banner");
     print("      -c, --config <file>                  Load key=value defaults");
-    print("      --format <table|json|csv|md|grep|rustscan>");
+    print("      --format <table|json|csv|md|grep|rustscan|html>");
     print("      --json / --out <file>");
     print("      -- <cmd/args...>                     Handoff open ports to nmap or custom command");
+    print("  nilimap ping <host> <port> [--count <n>] [--interval <ms>] [--timeout <ms>]");
+    print("  nilimap cidr <ipv4/prefix>");
     print("  nilimap watch <target> --ports <spec> [--interval <ms>] [--count <n>] [--timeout <ms>]");
     print("  nilimap dns-wire <server> <domain> [--port <p>] [--type A|AAAA|TXT|MX|NS|CNAME] [--timeout <ms>]");
     print("  nilimap dns <host>");
@@ -51,6 +56,37 @@ func usage() {
     print("  nilimap diff <baseline.json> <current.json>");
     print("  nilimap lab [tcp|udp|http|ws|all]");
     print("  nilimap learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]");
+}
+
+func run_ping() -> int {
+    if arg_count() < 4 { os.eprint("error: ping requires <host> <port>"); return 1; }
+    host = arg(2);
+    mut port = u16(0);
+    match parse_int(arg(3)) {
+        Some(p) => {
+            if p < 1 || p > 65535 { os.eprint("error: port must be 1..65535"); return 1; }
+            port = u16(p);
+        }
+        None => { os.eprint("error: invalid port"); return 1; }
+    }
+    mut count = 5;
+    mut interval_ms = 200;
+    mut timeout_ms = i32(1000);
+    mut i = 4;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--count" && i + 1 < arg_count() {
+            if let Some(n) = parse_int(arg(i + 1)) { count = max(1, n); }
+            i += 2;
+        } else if flag == "--interval" && i + 1 < arg_count() {
+            if let Some(ms) = parse_int(arg(i + 1)) { interval_ms = max(0, ms); }
+            i += 2;
+        } else if flag == "--timeout" && i + 1 < arg_count() {
+            if let Some(ms) = parse_int(arg(i + 1)) { timeout_ms = i32(max(10, ms)); }
+            i += 2;
+        } else { os.eprint(f"error: unknown ping option '{flag}'"); return 1; }
+    }
+    return ping.run_tcp_ping(&host, port, count, interval_ms, timeout_ms);
 }
 
 func run_dns(host: str) -> int {
@@ -458,6 +494,7 @@ func run_scan() -> int {
     else if fmt == "md" || fmt == "markdown" { output = scanner.format_markdown(&summary); }
     else if fmt == "grep" { output = scanner.format_grep(&summary); }
     else if fmt == "rustscan" { output = scanner.format_rustscan_grep(&summary); }
+    else if fmt == "html" { output = report.format_html(&summary); }
     else if fmt == "table" {
         if accessible {
             for r in summary.results { output.push(f"{r.host}:{r.port} {r.state} {r.service} {r.banner}\n"); }
@@ -497,6 +534,11 @@ func main() -> int {
     if cmd == "http" { return run_http(); }
     if cmd == "tls" { return run_tls(); }
     if cmd == "udp" { return run_udp(); }
+    if cmd == "ping" { return run_ping(); }
+    if cmd == "cidr" {
+        if arg_count() < 3 { os.eprint("error: cidr requires <ipv4/prefix>"); return 1; }
+        return cidr_calc.print_cidr(arg(2));
+    }
     if cmd == "watch" { return run_watch(); }
     if cmd == "diff" {
         if arg_count() < 4 { os.eprint("error: diff requires <baseline.json> <current.json>"); return 1; }

@@ -24,14 +24,21 @@ Instead of blocking threads or hitting `poll()`'s `O(N)` kernel scan barrier per
 - **Adaptive SRTT timeouts (`--adaptive`)**: Tracks smoothed RTT across completed connections to tighten or relax timeouts dynamically.
 - **Zero fd leaks**: Every fd is tracked and closed immediately on completion, error, or timeout.
 
-## Phase 2: Deep Protocol & X.509 Inspection (`src/probes.nili`)
+## Phase 2: Parallel Deep Protocol & X.509 Inspection (`src/probes.nili`)
 
-Only confirmed-open ports enter Phase 2:
+Only confirmed-open ports enter Phase 2, running concurrently across CPU cores via `std.thread.map`:
 
-- **Passive banner grabbing**: SSH, SMTP, FTP, IMAP, POP3, MySQL, VNC.
+- **Passive banner grabbing**: SSH, SMTP, FTP, IMAP, POP3, VNC.
+- **Database protocol dissection**: **MySQL Handshake v10** (extracts server version string from protocol `0x0a` greeting) and **PostgreSQL v3 SSLRequest** (`0x04d2162f`, distinguishes TLS-enabled `'S'` vs cleartext `'N'`).
 - **Active protocol probes**: Redis (`PING`), Memcached (`version`), HTTP/HTTPS.
 - **OpenSSL TLS / X.509**: Protocol version, cipher suite, public key size (`EVP_PKEY_get_bits`), expiry timestamp (`X509_get0_notAfter` / `ASN1_TIME_print`), Subject, Issuer, weak TLS warning, and optional CA/SNI verification.
 - **`httpstat`-style timing breakdown**: Measures `DNS`, `TCP`, `TLS`, `TTFB`, and `Total` milliseconds plus `<title>`, `Server`, `X-Powered-By`, and security headers (`HSTS`, `CSP`, `XFO`, `XCTO`).
+
+## Reporting & Utilities
+
+- **`src/report.nili`**: Self-contained dark-mode HTML5 inventory report (`--format html`) with KPI cards, live search, and state filters.
+- **`src/ping.nili`**: TCP handshake ping (`nilimap ping`) with packet loss, min/avg/p50/p95/max, jitter, and Unicode sparkline histogram.
+- **`src/cidr_calc.nili`**: IPv4 CIDR calculator (`nilimap cidr`) with netmask, wildcard, usable host range, and RFC scope classification.
 
 ## Native Protocol Education & Diagnostics
 

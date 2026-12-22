@@ -483,11 +483,54 @@ func probe_text_cmd(host: str, port: u16, cmd: str, timeout_ms: i32) -> String {
     return String.new();
 }
 
+func parse_mysql_handshake(raw: &Vec[u8]) -> String {
+    // MySQL HandshakeV10: [3B len][1B seq=0][1B proto=0x0a][NUL-terminated server version]
+    if len(raw) < 7 || raw[3] != u8(0) || raw[4] != u8(10) {
+        return String.new();
+    }
+    mut ver = String.new();
+    for i in 5..len(raw) {
+        b = raw[i];
+        if b == u8(0) { break; }
+        if b < u8(32) || b > u8(126) { return String.new(); }
+        ver.push_char(char(b));
+        if len(ver) >= 64 { break; }
+    }
+    if ver == "" { return String.new(); }
+    return f"MySQL {ver}";
+}
+
+func probe_postgres_ssl(host: str, port: u16, timeout_ms: i32) -> String {
+    // PostgreSQL v3 SSLRequest: length=8, code=80877103 (0x04d2162f)
+    match net.tcp_connect_timeout(host, port, timeout_ms) {
+        Ok(stream) => {
+            using s = stream {
+                mut wire: Vec[u8] = Vec.new();
+                wire.push(u8(0)); wire.push(u8(0)); wire.push(u8(0)); wire.push(u8(8));
+                wire.push(u8(4)); wire.push(u8(210)); wire.push(u8(22)); wire.push(u8(47));
+                if let Ok(_) = s.write_all(&wire, timeout_ms) {
+                    if let Ok(raw) = s.read_timeout(8, timeout_ms) {
+                        if len(raw) == 1 && raw[0] == u8('S') {
+                            return String.from("PostgreSQL (TLS enabled)");
+                        }
+                        if len(raw) == 1 && raw[0] == u8('N') {
+                            return String.from("PostgreSQL (cleartext)");
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.new();
+}
+
 pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: bool, http_probe: bool, tls_probe: bool, ca_file: str) -> DeepInfo {
     mut banner = String.new();
     mut tls_info = String.new();
     mut http_info = String.new();
     mut details = String.new();
+    mut detected_service = String.new();
     p = int(port);
 
     if grab_banner {
@@ -496,7 +539,15 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
                 using s = stream {
                     match s.read_timeout(256, min(timeout_ms, i32(150))) {
                         Ok(raw) => {
-                            if len(raw) > 0 { banner = protocols.sanitize_bytes(&raw); }
+                            if len(raw) > 0 {
+                                mysql = parse_mysql_handshake(&raw);
+                                if mysql != "" {
+                                    banner = mysql;
+                                    detected_service = String.from("mysql");
+                                } else {
+                                    banner = protocols.sanitize_bytes(&raw);
+                                }
+                            }
                         }
                         Err(_) => {}
                     }
@@ -510,6 +561,12 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
         banner = probe_text_cmd(host, port, "PING\r\n", min(timeout_ms, i32(250)));
     } else if banner == "" && p == 11211 {
         banner = probe_text_cmd(host, port, "version\r\n", min(timeout_ms, i32(250)));
+    } else if banner == "" && (p == 5432 || p == 5433) {
+        pg = probe_postgres_ssl(host, port, min(timeout_ms, i32(250)));
+        if pg != "" {
+            banner = pg;
+            detected_service = String.from("postgres");
+        }
     }
 
     if tls_probe || is_tls_port(port) {
@@ -537,7 +594,15 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
         }
     }
 
-    mut service = protocols.identify_banner(port, &banner);
+    if banner == "" && tls_info == "" && http_info == "" && grab_banner {
+        pg = probe_postgres_ssl(host, port, min(timeout_ms, i32(200)));
+        if pg != "" {
+            banner = pg;
+            detected_service = String.from("postgres");
+        }
+    }
+
+    mut service = if detected_service != "" { detected_service } else { protocols.identify_banner(port, &banner) };
     if http_info != "" && (service == "unknown" || service == "http-alt" || service == "dev-http") {
         service = String.from("http");
     } else if tls_info != "" && service == "unknown" {

@@ -18,6 +18,10 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 
 ![Nilimap Deep Scan, X.509 & httpstat](assets/nilimap-scan.png)
 
+## Interactive HTML Inventory Report (`--format html`)
+
+![Nilimap Interactive HTML Report](assets/nilimap-report.png)
+
 ## Observed Local Benchmarks (Linux x86-64 loopback, `-O3`)
 
 ### Full 65,535 ports (`127.0.0.1:1-65535`)
@@ -55,7 +59,7 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 | Native RFC 1035 binary DNS dissector (`dns-wire`) | ✅ | ❌ | via NSE |
 | Continuous drift monitor (`watch`) & JSON `diff` | ✅ | ❌ | `ndiff` (separate) |
 | Live loopback protocol lab & ASCII guides (`lab`/`learn`) | ✅ | ❌ | ❌ |
-| 6 output formats (`table`, `json`, `csv`, `md`, `grep`, `rustscan`) | ✅ | `greppable`/text | normal/XML/grep |
+| 7 output formats (`table`, `json`, `csv`, `md`, `grep`, `rustscan`, `html`) | ✅ | `greppable`/text | normal/XML/grep |
 
 ## Live Protocol Dissector & Lab
 
@@ -77,6 +81,15 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 ./build/nilimap scan 127.0.0.1 --top 100 -g --no-banner
 ./build/nilimap scan 127.0.0.1 -p 22,80,443 -- -sV -Pn
 
+# Interactive dark-mode HTML5 inventory report
+./build/nilimap scan 127.0.0.1 -p 22,80,443,3306,5432 --banner --http-probe --tls-probe --format html --out report.html
+
+# TCP handshake ping with jitter & sparkline
+./build/nilimap ping 127.0.0.1 443 --count 10 --interval 200
+
+# IPv4 CIDR / subnet calculator
+./build/nilimap cidr 192.168.1.42/24
+
 # Continuous drift monitor & JSON baseline diff
 ./build/nilimap watch 127.0.0.1 --ports 22,80,443 --interval 2000 --count 5
 ./build/nilimap diff baseline.json current.json
@@ -93,7 +106,9 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 
 | Subcommand | Purpose |
 | --- | --- |
-| `scan` *(aliases: `inspect`, `rustscan`)* | Multi-shard `epoll` port scanner + Phase 2 deep inspector + `--` handoff |
+| `scan` *(aliases: `inspect`, `rustscan`)* | Multi-shard `epoll` port scanner + parallel Phase 2 deep inspector (SSH, HTTP, TLS/X.509, MySQL v10, PostgreSQL SSLRequest, Redis, Memcached) + `--format html` + `--` handoff |
+| `ping` | TCP handshake latency probe with packet loss %, min/avg/p50/p95/max, jitter, and Unicode sparkline (`▁▂▃▄▅▆▇█`) |
+| `cidr` | IPv4 CIDR / subnet calculator (network, broadcast, netmask, wildcard, usable range, RFC scope classification) |
 | `watch` | Periodic drift monitoring across a target & port spec |
 | `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`) |
 | `http` | `httpstat`-style HTTP timing breakdown + `<title>` + security headers |

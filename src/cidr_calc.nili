@@ -1,0 +1,97 @@
+// Nilimap IPv4 CIDR / subnet calculator with scope classification.
+
+func parse_ipv4(s: str) -> Result[u64, String] {
+    parts = s.split(".");
+    if len(parts) != 4 { return Err(String.from("expected dotted-quad IPv4 address")); }
+    mut val = u64(0);
+    for p in parts {
+        match parse_int(p.clone()) {
+            Some(n) => {
+                if n < 0 || n > 255 { return Err(String.from("IPv4 octet must be 0..255")); }
+                val = (val << u64(8)) | u64(n);
+            }
+            None => { return Err(String.from("invalid IPv4 octet")); }
+        }
+    }
+    return Ok(val);
+}
+
+func fmt_ipv4(v: u64) -> String {
+    a = (v >> u64(24)) & u64(0xff);
+    b = (v >> u64(16)) & u64(0xff);
+    c = (v >> u64(8)) & u64(0xff);
+    d = v & u64(0xff);
+    return f"{a}.{b}.{c}.{d}";
+}
+
+func classify_scope(ip: u64) -> str {
+    a = int((ip >> u64(24)) & u64(0xff));
+    b = int((ip >> u64(16)) & u64(0xff));
+    if a == 127 { return "Loopback (RFC 1122)"; }
+    if a == 10 { return "Private (RFC 1918)"; }
+    if a == 172 && b >= 16 && b <= 31 { return "Private (RFC 1918)"; }
+    if a == 192 && b == 168 { return "Private (RFC 1918)"; }
+    if a == 169 && b == 254 { return "Link-Local (RFC 3927)"; }
+    if a == 100 && b >= 64 && b <= 127 { return "CGNAT Shared Space (RFC 6598)"; }
+    if a >= 224 && a <= 239 { return "Multicast (RFC 5771)"; }
+    if a == 0 { return "Unspecified (RFC 1122)"; }
+    return "Public / Globally Routable";
+}
+
+pub func print_cidr(spec: str) -> int {
+    mut ip_part = String.from(spec);
+    mut prefix = 32;
+    match spec.find("/") {
+        Some(idx) => {
+            ip_part = spec.slice(0, idx);
+            match parse_int(spec.slice(idx + 1, len(spec))) {
+                Some(p) => {
+                    if p < 0 || p > 32 {
+                        print("error: CIDR prefix must be between 0 and 32");
+                        return 1;
+                    }
+                    prefix = p;
+                }
+                None => {
+                    print("error: invalid CIDR prefix");
+                    return 1;
+                }
+            }
+        }
+        None => {}
+    }
+
+    match parse_ipv4(&ip_part) {
+        Ok(ip) => {
+            mut mask = u64(0);
+            if prefix == 0 {
+                mask = u64(0);
+            } else {
+                mask = (u64(0xffffffff) << u64(32 - prefix)) & u64(0xffffffff);
+            }
+            wildcard = (u64(0xffffffff) ^ mask) & u64(0xffffffff);
+            network = ip & mask;
+            broadcast = network | wildcard;
+            total_hosts = u64(1) << u64(32 - prefix);
+            usable_hosts = if prefix >= 31 { total_hosts } else { total_hosts - u64(2) };
+            first_host = if prefix >= 31 { network } else { network + u64(1) };
+            last_host = if prefix >= 31 { broadcast } else { broadcast - u64(1) };
+
+            print(f"CIDR Analysis: {fmt_ipv4(ip)}/{prefix}");
+            print(f"  Network      : {fmt_ipv4(network)}/{prefix}");
+            print(f"  Broadcast    : {fmt_ipv4(broadcast)}");
+            print(f"  Netmask      : {fmt_ipv4(mask)}");
+            print(f"  Wildcard     : {fmt_ipv4(wildcard)}");
+            print(f"  First Host   : {fmt_ipv4(first_host)}");
+            print(f"  Last Host    : {fmt_ipv4(last_host)}");
+            print(f"  Total Addrs  : {total_hosts}");
+            print(f"  Usable Hosts : {usable_hosts}");
+            print(f"  Scope        : {classify_scope(network)}");
+            return 0;
+        }
+        Err(err) => {
+            print(f"error: {err}");
+            return 1;
+        }
+    }
+}

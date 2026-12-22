@@ -1,0 +1,75 @@
+// Nilimap interactive self-contained HTML5 dark-mode inventory report.
+import scanner;
+
+func html_escape(s: str) -> String {
+    mut out = String.new();
+    for b in s.bytes() {
+        if b == u8('&') { out.push("&amp;"); }
+        else if b == u8('<') { out.push("&lt;"); }
+        else if b == u8('>') { out.push("&gt;"); }
+        else if b == u8('"') { out.push("&quot;"); }
+        else if b == u8('\'') { out.push("&#39;"); }
+        else { out.push_char(char(b)); }
+    }
+    return out;
+}
+
+pub func format_html(summary: &scanner.ScanSummary) -> String {
+    pps = (summary.total_probed * 1000) / max(1, summary.elapsed_ms);
+    mut rows = String.new();
+    for r in summary.results {
+        state_cls = if r.state == "open" { "st-open" } else if r.state == "closed" { "st-closed" } else { "st-filt" };
+        host_e = html_escape(&r.host);
+        svc_e = html_escape(&r.service);
+        st_e = html_escape(&r.state);
+        mut detail = r.banner.clone();
+        if detail == "" { detail = r.tls_info.clone(); }
+        if detail == "" { detail = r.http_info.clone(); }
+        det_e = html_escape(&detail);
+        rows.push(f"<tr data-state=\"{st_e}\"><td class=\"mono\">{host_e}</td><td class=\"mono port\">{r.port}</td><td><span class=\"badge {state_cls}\">{st_e}</span></td><td class=\"mono\">{r.latency_ms}ms</td><td><span class=\"svc\">{svc_e}</span></td><td class=\"detail mono\">{det_e}</td></tr>\n");
+    }
+
+    mut out = String.new();
+    out.push("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Nilimap Inventory Report</title><style>");
+    out.push(":root{--bg:#090d16;--surf:#111827;--surf2:#172133;--bd:#23324b;--txt:#e6edf7;--mut:#8fa2bf;--cyan:#38bdf8;--grn:#34d399;--amb:#fbbf24;--red:#f87171;--pur:#a78bfa;}");
+    out.push("*{box-sizing:border-box;margin:0;padding:0;}body{font-family:Inter,system-ui,-apple-system,sans-serif;background:radial-gradient(circle at top right,#162544 0%,var(--bg) 52%);color:var(--txt);min-height:100vh;padding:28px 24px 64px;}");
+    out.push(".wrap{max-width:1200px;margin:0 auto;}.head{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--bd);padding-bottom:18px;margin-bottom:24px;}");
+    out.push(".brand{display:flex;align-items:center;gap:12px;}.mark{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,var(--cyan),var(--pur));display:grid;place-items:center;color:#07111f;font-weight:900;font-size:18px;}");
+    out.push(".brand h1{font-size:20px;letter-spacing:-0.02em;}.brand p{font-size:12px;color:var(--mut);}");
+    out.push(".meta{font-size:12px;color:var(--mut);padding:6px 12px;border:1px solid var(--bd);border-radius:999px;background:var(--surf);}");
+    out.push(".kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:22px;}.kpi{background:var(--surf);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;}");
+    out.push(".kpi span{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px;}.kpi strong{font-size:22px;letter-spacing:-0.02em;}");
+    out.push(".c-grn{color:var(--grn);}.c-cyan{color:var(--cyan);}.c-amb{color:var(--amb);}.c-pur{color:var(--pur);}");
+    out.push(".bar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;}");
+    out.push(".search{flex:1;min-width:240px;background:var(--surf);border:1px solid var(--bd);border-radius:9px;color:var(--txt);padding:9px 14px;font-size:13px;}");
+    out.push(".filters{display:flex;gap:8px;}.fbtn{background:var(--surf);border:1px solid var(--bd);color:var(--mut);padding:8px 13px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;}");
+    out.push(".fbtn.active{background:var(--surf2);color:var(--cyan);border-color:var(--cyan);}");
+    out.push(".tbl-wrap{background:var(--surf);border:1px solid var(--bd);border-radius:14px;overflow:hidden;}table{width:100%;border-collapse:collapse;font-size:13px;}");
+    out.push("th{background:var(--surf2);text-align:left;padding:11px 14px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);border-bottom:1px solid var(--bd);}");
+    out.push("td{padding:11px 14px;border-bottom:1px solid rgba(35,50,75,.65);vertical-align:top;}tr:last-child td{border-bottom:none;}");
+    out.push(".mono{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:12.5px;}.port{color:var(--cyan);font-weight:700;}.detail{color:#c9d6e9;max-width:520px;word-break:break-word;}");
+    out.push(".badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;}");
+    out.push(".st-open{background:rgba(52,211,153,.14);color:var(--grn);border:1px solid rgba(52,211,153,.35);}");
+    out.push(".st-closed{background:rgba(248,113,113,.12);color:var(--red);border:1px solid rgba(248,113,113,.3);}");
+    out.push(".st-filt{background:rgba(251,191,36,.12);color:var(--amb);border:1px solid rgba(251,191,36,.3);}");
+    out.push(".svc{display:inline-block;padding:2px 8px;border-radius:6px;background:rgba(56,189,248,.1);color:var(--cyan);border:1px solid rgba(56,189,248,.22);font-size:11.5px;font-weight:600;}");
+    out.push("</style></head><body><div class=\"wrap\">");
+    out.push("<header class=\"head\"><div class=\"brand\"><div class=\"mark\">N</div><div><h1>Nilimap Inventory Report</h1><p>Authorized network scan &amp; deep protocol inspection</p></div></div>");
+    out.push(f"<div class=\"meta\">{len(summary.targets)} host(s) &middot; {summary.elapsed_ms} ms &middot; ~{pps} ports/s</div></header>");
+    out.push("<section class=\"kpis\">");
+    out.push(f"<div class=\"kpi\"><span>Probed</span><strong class=\"c-cyan\">{summary.total_probed}</strong></div>");
+    out.push(f"<div class=\"kpi\"><span>Open</span><strong class=\"c-grn\">{summary.open_count}</strong></div>");
+    out.push(f"<div class=\"kpi\"><span>Closed</span><strong>{summary.closed_count}</strong></div>");
+    out.push(f"<div class=\"kpi\"><span>Filtered</span><strong class=\"c-amb\">{summary.filtered_count}</strong></div>");
+    out.push(f"<div class=\"kpi\"><span>RTT p50 / p95</span><strong class=\"c-pur\">{summary.stats.p50_ms}/{summary.stats.p95_ms}ms</strong></div>");
+    out.push(f"<div class=\"kpi\"><span>Throughput</span><strong class=\"c-cyan\">{pps} p/s</strong></div>");
+    out.push("</section>");
+    out.push("<div class=\"bar\"><input id=\"q\" class=\"search\" placeholder=\"Filter by host, port, service, banner, TLS cipher...\">");
+    out.push("<div class=\"filters\"><button class=\"fbtn active\" data-f=\"all\">All</button><button class=\"fbtn\" data-f=\"open\">Open</button><button class=\"fbtn\" data-f=\"closed\">Closed</button><button class=\"fbtn\" data-f=\"filtered\">Filtered</button></div></div>");
+    out.push("<div class=\"tbl-wrap\"><table><thead><tr><th>Host</th><th>Port</th><th>State</th><th>RTT</th><th>Service</th><th>Banner / TLS / HTTP</th></tr></thead><tbody id=\"rows\">");
+    out.push(&rows);
+    out.push("</tbody></table></div></div>");
+    out.push("<script>let sf='all';const q=document.getElementById('q'),rs=[...document.querySelectorAll('#rows tr')];function apply(){const t=q.value.toLowerCase();rs.forEach(r=>{const okF=sf==='all'||r.dataset.state===sf,okQ=!t||r.innerText.toLowerCase().includes(t);r.style.display=(okF&&okQ)?'':'none';});}q.addEventListener('input',apply);document.querySelectorAll('.fbtn').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.fbtn').forEach(x=>x.classList.remove('active'));b.classList.add('active');sf=b.dataset.f;apply();}));</script>");
+    out.push("</body></html>\n");
+    return out;
+}

@@ -248,5 +248,67 @@ diff_out=$("$tmp/nilimap" diff "$tmp/snap1.json" "$tmp/snap2.json")
 printf '%s\n' "$diff_out" | grep -q "+ OPENED: 127.0.0.1:9999"
 printf '%s\n' "$diff_out" | grep -q -- "- CLOSED: 127.0.0.1:$bport"
 
+# 11-14. HTML report, TCP ping (sparkline/jitter), CIDR calculator, PostgreSQL SSLRequest & MySQL Handshake v10.
+cidr_out=$("$tmp/nilimap" cidr 192.168.1.42/24)
+printf '%s\n' "$cidr_out" | grep -q "Network      : 192.168.1.0/24"
+printf '%s\n' "$cidr_out" | grep -q "Broadcast    : 192.168.1.255"
+printf '%s\n' "$cidr_out" | grep -q "Usable Hosts : 254"
+printf '%s\n' "$cidr_out" | grep -q "Private (RFC 1918)"
+
+python3 - "$tmp/db_ports" <<'PY' &
+import socket, sys, threading, time
+pfile = sys.argv[1]
+pg = socket.socket(); pg.bind(("127.0.0.1", 0)); pg.listen(16); p_pg = pg.getsockname()[1]
+my = socket.socket(); my.bind(("127.0.0.1", 0)); my.listen(16); p_my = my.getsockname()[1]
+def serve_pg():
+    while True:
+        try:
+            c, _ = pg.accept()
+            data = c.recv(8)
+            if data == b"\x00\x00\x00\x08\x04\xd2\x16\x2f":
+                c.sendall(b"S")
+            c.close()
+        except Exception:
+            break
+def serve_my():
+    pkt = b"\x0a8.4.3-nilimap\x00" + b"\x00" * 32
+    hdr = len(pkt).to_bytes(3, "little") + b"\x00"
+    while True:
+        try:
+            c, _ = my.accept()
+            c.sendall(hdr + pkt)
+            c.close()
+        except Exception:
+            break
+threading.Thread(target=serve_pg, daemon=True).start()
+threading.Thread(target=serve_my, daemon=True).start()
+open(pfile, "w").write(f"{p_pg} {p_my}\n")
+time.sleep(8)
+PY
+dbpid=$!
+tries=0
+while [ ! -s "$tmp/db_ports" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+read p_pg p_my < "$tmp/db_ports"
+
+html_out=$("$tmp/nilimap" scan 127.0.0.1 --ports "$p_pg,$p_my" --banner --format html)
+printf '%s\n' "$html_out" | grep -q "Nilimap Inventory Report"
+printf '%s\n' "$html_out" | grep -q "st-open"
+printf '%s\n' "$html_out" | grep -q "MySQL 8.4.3-nilimap"
+
+ping_out=$("$tmp/nilimap" ping 127.0.0.1 "$p_my" --count 4 --interval 10 --timeout 1000)
+printf '%s\n' "$ping_out" | grep -q "sent=4 received=4 loss=0% spark="
+printf '%s\n' "$ping_out" | grep -q "jitter="
+
+db_json=$("$tmp/nilimap" scan 127.0.0.1 -p "$p_pg,$p_my" --banner --open-only --format json)
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_p = {r["port"]: r for r in d["results"]}
+p_pg, p_my = int(sys.argv[2]), int(sys.argv[3])
+assert by_p[p_pg]["service"] == "postgres" and "TLS enabled" in by_p[p_pg]["banner"], by_p[p_pg]
+assert by_p[p_my]["service"] == "mysql" and "MySQL 8.4.3-nilimap" in by_p[p_my]["banner"], by_p[p_my]
+' "$db_json" "$p_pg" "$p_my"
+kill "$dbpid" 2>/dev/null || true; wait "$dbpid" 2>/dev/null || true
+
 kill "$bpid" "$hpid" "$upid" "$tpid" 2>/dev/null || true; wait "$bpid" 2>/dev/null || true
-printf 'Nilimap full suite passed (204-port poll() batch scan, deep TLS/X.509, HTTP title/security headers, SSH banner, UDP, 5 formats, diff, protocol lab)\n'
+printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509, HTTP, SSH, MySQL, PostgreSQL, UDP, HTML/6 formats, ping, cidr, diff, protocol lab)\n'

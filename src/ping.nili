@@ -1,0 +1,92 @@
+// Nilimap TCP handshake latency ping with jitter and Unicode sparkline histogram.
+import std.net;
+import std.os;
+
+extern func usleep(usec: u32) -> i32;
+
+func sort_ints(vals: &mut Vec[int]) {
+    n = len(vals);
+    for i in 0..n {
+        mut min_i = i;
+        for j in (i + 1)..n {
+            if vals[j] < vals[min_i] { min_i = j; }
+        }
+        if min_i != i {
+            tmp = vals[i];
+            vals[i] = vals[min_i];
+            vals[min_i] = tmp;
+        }
+    }
+}
+
+func sparkline(samples: &Vec[int]) -> String {
+    if len(samples) == 0 { return String.new(); }
+    mut mx = 1;
+    for v in samples {
+        if v > mx { mx = v; }
+    }
+    bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    mut out = String.new();
+    for v in samples {
+        if v < 0 {
+            out.push("×");
+        } else {
+            idx = min(7, (v * 7) / mx);
+            out.push(bars[idx]);
+        }
+    }
+    return out;
+}
+
+pub func run_tcp_ping(host: str, port: u16, count: int, interval_ms: int, timeout_ms: i32) -> int {
+    probes = max(1, count);
+    print(f"TCP ping {host}:{port} ({probes} probes, interval={interval_ms}ms, timeout={timeout_ms}ms)");
+    mut rtts: Vec[int] = Vec.new();
+    mut timeline: Vec[int] = Vec.new();
+    mut ok_count = 0;
+
+    for seq in 1..(probes + 1) {
+        t0 = os.now_ms();
+        match net.tcp_connect_timeout(host, port, timeout_ms) {
+            Ok(stream) => {
+                rtt = max(0, os.now_ms() - t0);
+                using _s = stream {}
+                ok_count += 1;
+                rtts.push(rtt);
+                timeline.push(rtt);
+                print(f"  seq={seq}  {host}:{port}  connected  rtt={rtt}ms");
+            }
+            Err(err) => {
+                timeline.push(-1);
+                print(f"  seq={seq}  {host}:{port}  unreachable ({err})");
+            }
+        }
+        if seq < probes && interval_ms > 0 {
+            ikwid { usleep(u32(interval_ms * 1000)); }
+        }
+    }
+
+    loss_pct = ((probes - ok_count) * 100) / probes;
+    print(f"--- {host}:{port} ping statistics ---");
+    print(f"sent={probes} received={ok_count} loss={loss_pct}% spark={sparkline(&timeline)}");
+    if ok_count == 0 { return 1; }
+
+    mut total = 0;
+    mut jitter_sum = 0;
+    for i in 0..len(rtts) {
+        total += rtts[i];
+        if i > 0 {
+            diff = rtts[i] - rtts[i - 1];
+            jitter_sum += if diff < 0 { -diff } else { diff };
+        }
+    }
+    avg = total / ok_count;
+    jitter = if ok_count > 1 { jitter_sum / (ok_count - 1) } else { 0 };
+    sort_ints(&mut rtts);
+    mn = rtts[0];
+    mx = rtts[len(rtts) - 1];
+    p50 = rtts[len(rtts) / 2];
+    p95 = rtts[min(len(rtts) - 1, ((len(rtts) - 1) * 95) / 100)];
+    print(f"rtt min={mn}ms avg={avg}ms p50={p50}ms p95={p95}ms max={mx}ms jitter={jitter}ms");
+    return 0;
+}
