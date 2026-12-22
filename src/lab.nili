@@ -1,0 +1,117 @@
+// Live loopback interactive protocol lab: real wire exchanges with step-by-step traces.
+import std.net;
+import std.http;
+import std.text;
+
+func to_bytes(s: str) -> Vec[u8] {
+    mut out: Vec[u8] = Vec.new();
+    for b in s.bytes() { out.push(b); }
+    return out;
+}
+
+func lab_tcp() {
+    print("=== LIVE LAB: TCP 3-Way Handshake, Byte Stream & Half-Close ===");
+    using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
+        port = listener.local_addr().port;
+        print(f"1. [server] LISTEN 127.0.0.1:{port}");
+        using client = net.tcp_connect_timeout("127.0.0.1", port, i32(1000)).unwrap() {
+            print(f"2. [client] CONNECT -> SYN/SYN-ACK/ACK complete (local port {client.local_addr().port})");
+            using server = listener.accept_timeout(i32(1000)).unwrap() {
+                print(f"3. [server] ACCEPT peer {server.peer_addr().to_string()}");
+                payload = to_bytes("SYN-DATA");
+                sent = client.write_all(&payload, i32(1000)).unwrap();
+                print(f"4. [client] SEND {sent} bytes: \"SYN-DATA\"");
+                got = server.read_timeout(64, i32(1000)).unwrap();
+                print(f"5. [server] RECV {len(got)} bytes: \"{text.from_bytes(&got).unwrap()}\"");
+                client.shutdown_write().unwrap();
+                print("6. [client] SHUT_WR (sends TCP FIN)");
+                eof = server.read_timeout(64, i32(1000)).unwrap();
+                print(f"7. [server] RECV {len(eof)} bytes -> EOF (clean half-close)");
+            }
+        }
+        print("8. [both]   CLOSE via `using` guards (zero FD leaks)");
+    }
+}
+
+func lab_udp() {
+    print("=== LIVE LAB: UDP Connectionless Datagrams ===");
+    using a = net.udp_bind("127.0.0.1", u16(0)).unwrap() {
+        using b = net.udp_bind("127.0.0.1", u16(0)).unwrap() {
+            dst = b.local_addr();
+            print(f"1. [A] BIND {a.local_addr().to_string()} | [B] BIND {dst.to_string()}");
+            msg = to_bytes("DGRAM-PKT");
+            n = a.send_to(&msg, &dst, i32(1000)).unwrap();
+            print(f"2. [A -> B] SENDTO {n} bytes: \"DGRAM-PKT\"");
+            pkt = b.recv_from(64, i32(1000)).unwrap();
+            print(f"3. [B] RECVFROM {len(pkt.data)} bytes from {pkt.from.to_string()}: \"{text.from_bytes(&pkt.data).unwrap()}\"");
+            print("4. Message boundary preserved in one discrete datagram.");
+        }
+    }
+}
+
+func lab_http() {
+    print("=== LIVE LAB: HTTP/1.1 Chunked Transfer-Encoding ===");
+    using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
+        port = listener.local_addr().port;
+        using client = net.tcp_connect_timeout("127.0.0.1", port, i32(1000)).unwrap() {
+            using server = listener.accept_timeout(i32(1000)).unwrap() {
+                raw_req = to_bytes(f"GET /stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+                client.write_all(&raw_req, i32(1000)).unwrap();
+                print("1. [client] -> GET /stream HTTP/1.1");
+                req = http.read_request(&server, i32(1000)).unwrap();
+                print(f"2. [server] parsed method={req.method} path={req.path}");
+                headers: Vec[http.Header] = Vec.new();
+                http.write_chunked_start(&server, 200, "OK", &headers, i32(1000)).unwrap();
+                c1 = to_bytes("hello-");
+                c2 = to_bytes("chunked");
+                http.write_chunk(&server, &c1, i32(1000)).unwrap();
+                http.write_chunk(&server, &c2, i32(1000)).unwrap();
+                http.write_chunked_end(&server, i32(1000)).unwrap();
+                print("3. [server] -> Transfer-Encoding: chunked (6\\r\\nhello-\\r\\n7\\r\\nchunked\\r\\n0\\r\\n\\r\\n)");
+                raw_resp = client.read_timeout(512, i32(1000)).unwrap();
+                print(f"4. [client] <- received {len(raw_resp)} raw wire bytes");
+            }
+        }
+    }
+}
+
+func lab_ws() {
+    print("=== LIVE LAB: RFC 6455 WebSocket Framing & Masking ===");
+    using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
+        port = listener.local_addr().port;
+        using client = net.tcp_connect_timeout("127.0.0.1", port, i32(1000)).unwrap() {
+            using server = listener.accept_timeout(i32(1000)).unwrap() {
+                key = "dGhlIHNhbXBsZSBub25jZQ==";
+                accept = http.ws_accept_key(key);
+                print(f"1. [handshake] Sec-WebSocket-Accept = {accept}");
+                msg = to_bytes("ws-lab-ok");
+                http.ws_send(&client, http.WsOpcode.Text, &msg, true, i32(1000)).unwrap();
+                print("2. [client] -> masked Text frame (FIN=1, opcode=0x1, MASK=1)");
+                got = http.ws_recv(&server, i32(1000)).unwrap();
+                print(f"3. [server] <- unmasked payload: \"{text.from_bytes(&got.payload).unwrap()}\"");
+                empty: Vec[u8] = Vec.new();
+                http.ws_send(&server, http.WsOpcode.Close, &empty, false, i32(1000)).unwrap();
+                closed = http.ws_recv(&client, i32(1000)).unwrap();
+                match closed.opcode {
+                    http.WsOpcode.Close => { print("4. [client] <- received Close frame (opcode=0x8)"); }
+                    _ => { panic("unexpected opcode"); }
+                }
+            }
+        }
+    }
+}
+
+pub func run_lab(topic: str) -> bool {
+    if topic == "tcp" { lab_tcp(); return true; }
+    if topic == "udp" { lab_udp(); return true; }
+    if topic == "http" { lab_http(); return true; }
+    if topic == "ws" { lab_ws(); return true; }
+    if topic == "all" {
+        lab_tcp(); print("");
+        lab_udp(); print("");
+        lab_http(); print("");
+        lab_ws();
+        return true;
+    }
+    return false;
+}

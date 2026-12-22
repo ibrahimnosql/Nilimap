@@ -186,7 +186,7 @@ pub func resolve_template(host: str, want_family: i32) -> SockTemplate {
     }
 }
 
-pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], window_size: int, timeout_ms: i32, record_all: bool, track_filtered: bool) -> FastScanResult {
+pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], window_size: int, timeout_ms: i32, record_all: bool, track_filtered: bool, adaptive: bool) -> FastScanResult {
     total = len(jobs);
     mut open_jobs: Vec[ScanJob] = Vec.new();
     mut open_rtts: Vec[int] = Vec.new();
@@ -244,6 +244,9 @@ pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], 
         mut next_job = 0;
         mut in_flight = 0;
         mut next_reap = mono_ms() + 20;
+        mut rtt_samples = 0;
+        mut srtt_ms = 0;
+        mut eff_timeout = timeout_i;
         mut last_host_idx = -1;
         mut cur_family = i32(2);
         mut cur_size = u32(16);
@@ -286,6 +289,11 @@ pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], 
                 if rc == 0 {
                     rtt = max(0, mono_ms() - t0);
                     close(fd);
+                    if adaptive {
+                        rtt_samples += 1;
+                        srtt_ms = if rtt_samples == 1 { rtt } else { (srtt_ms * 7 + rtt) / 8 };
+                        if rtt_samples >= 8 { eff_timeout = min(timeout_i, max(35, srtt_ms * 4 + 25)); }
+                    }
                     open_jobs.push(job);
                     open_rtts.push(rtt);
                     if record_all {
@@ -301,7 +309,7 @@ pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], 
                             slot_fd[slot] = fd;
                             slot_job[slot] = j_idx;
                             slot_start[slot] = t0;
-                            slot_deadline[slot] = t0 + timeout_i;
+                            slot_deadline[slot] = t0 + eff_timeout;
                             in_flight += 1;
                         } else {
                             close(fd);
@@ -313,6 +321,11 @@ pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], 
                         rtt = max(0, mono_ms() - t0);
                         close(fd);
                         if err == ECONNREFUSED {
+                            if adaptive {
+                                rtt_samples += 1;
+                                srtt_ms = if rtt_samples == 1 { rtt } else { (srtt_ms * 7 + rtt) / 8 };
+                                if rtt_samples >= 8 { eff_timeout = min(timeout_i, max(35, srtt_ms * 4 + 25)); }
+                            }
                             closed_count += 1;
                             if record_all {
                                 all_states[j_idx] = i32(1);
@@ -349,6 +362,11 @@ pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], 
 
                         j_idx = slot_job[slot];
                         rtt = max(0, now - slot_start[slot]);
+                        if grc == 0 && (so_err == 0 || so_err == ECONNREFUSED) && adaptive {
+                            rtt_samples += 1;
+                            srtt_ms = if rtt_samples == 1 { rtt } else { (srtt_ms * 7 + rtt) / 8 };
+                            if rtt_samples >= 8 { eff_timeout = min(timeout_i, max(35, srtt_ms * 4 + 25)); }
+                        }
                         if grc == 0 && so_err == 0 {
                             open_jobs.push(jobs[j_idx]);
                             open_rtts.push(rtt);

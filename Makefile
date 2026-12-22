@@ -4,7 +4,7 @@ NILI ?= /home/ibrahim/opensource/nili/build/nili
 
 build:
 	mkdir -p build
-	$(NILI) build src/main.nili -o build/nilimap
+	$(NILI) build src/main.nili -o build/nilimap -O3
 
 test:
 	sh tests/test_nilimap.sh $(NILI)

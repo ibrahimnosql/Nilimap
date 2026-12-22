@@ -7,10 +7,48 @@ trap 'rm -rf "$tmp"' EXIT
 
 "$nili" build "$root/src/main.nili" -o "$tmp/nilimap"
 
-# 1. Protocol lab topics including nonblocking poll().
+# 1. Protocol lab topics including nonblocking poll() + live interactive labs.
 for topic in tcp udp dns http tls ws cidr poll; do
     "$tmp/nilimap" learn "$topic" | grep -q "==="
 done
+for topic in tcp udp http ws; do
+    "$tmp/nilimap" lab "$topic" | grep -q "LIVE LAB:"
+done
+
+# 1b. RFC 1035 binary DNS wire dissector against a local mock DNS responder.
+cat > "$tmp/mock_dns.nili" <<'EOF'
+import std.net;
+func main() {
+    port_file = arg(1);
+    using sock = net.udp_bind("127.0.0.1", u16(0)).unwrap() {
+        write_file(port_file, f"{sock.local_addr().port}").unwrap();
+        pkt = sock.recv_from(512, i32(10000)).unwrap();
+        // Echo query header + question, flip QR=1, ANCOUNT=1, append compression ptr + A 93.184.216.34
+        mut resp: Vec[u8] = Vec.new();
+        for b in pkt.data { resp.push(b); }
+        resp[2] = u8(0x81); resp[3] = u8(0x80);
+        resp[6] = u8(0x00); resp[7] = u8(0x01);
+        resp.push(u8(0xc0)); resp.push(u8(0x0c)); // pointer to question QNAME
+        resp.push(u8(0x00)); resp.push(u8(0x01)); // TYPE A
+        resp.push(u8(0x00)); resp.push(u8(0x01)); // CLASS IN
+        resp.push(u8(0x00)); resp.push(u8(0x00)); resp.push(u8(0x00)); resp.push(u8(60)); // TTL 60
+        resp.push(u8(0x00)); resp.push(u8(0x04)); // RDLENGTH 4
+        resp.push(u8(93)); resp.push(u8(184)); resp.push(u8(216)); resp.push(u8(34));
+        sock.send_to(&resp, &pkt.from, i32(2000)).unwrap();
+    }
+}
+EOF
+"$nili" build "$tmp/mock_dns.nili" -o "$tmp/mock_dns"
+"$tmp/mock_dns" "$tmp/dport" &
+dpid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    test -s "$tmp/dport" && break
+    sleep 0.05
+done
+dport=$(cat "$tmp/dport")
+dns_out=$("$tmp/nilimap" dns-wire 127.0.0.1 example.test --port "$dport" --type A --timeout 2000)
+printf '%s\n' "$dns_out" | grep -q "93.184.216.34"
+wait "$dpid" || true
 
 # 2. Native DNS lookup.
 "$tmp/nilimap" dns 127.0.0.1 | grep -q "127.0.0.1"
@@ -173,17 +211,29 @@ printf '%s\n' "$table_out" | grep -q "RTT min="
 "$tmp/nilimap" scan 127.0.0.1 --ports "$bport,$hport" --format md | grep -q "| Host | Port |"
 "$tmp/nilimap" scan 127.0.0.1 --ports "$bport,$hport" --format grep | grep -q "Host: 127.0.0.1 ()"
 
-# 7. Dedicated deep TLS inspection CLI.
+# 7. Dedicated deep TLS inspection CLI (protocol, cipher, key bits, expiry, subject).
 tls_out=$("$tmp/nilimap" tls 127.0.0.1 "$tport" --ca "$tmp/cert.pem" --timeout 2000)
 printf '%s\n' "$tls_out" | grep -q "TLS handshake OK"
 printf '%s\n' "$tls_out" | grep -q "Cipher"
+printf '%s\n' "$tls_out" | grep -q "KeyBits : 2048"
+printf '%s\n' "$tls_out" | grep -q "Expires :"
 printf '%s\n' "$tls_out" | grep -q "CN=127.0.0.1"
 
 # 8. UDP probe check.
 "$tmp/nilimap" udp 127.0.0.1 "$uport" --data ping-udp --timeout 1000 | grep -q "udp-pong"
 
-# 9. Native HTTP/1.1 probe check.
-"$tmp/nilimap" http "http://127.0.0.1:$hport/" | grep -q "nilimap-http-ok"
+# 9. Native HTTP/1.1 httpstat timing breakdown check.
+http_out=$("$tmp/nilimap" http "http://127.0.0.1:$hport/")
+printf '%s\n' "$http_out" | grep -q "DNS="
+printf '%s\n' "$http_out" | grep -q "TCP="
+printf '%s\n' "$http_out" | grep -q "TTFB="
+printf '%s\n' "$http_out" | grep -q "Nilimap Test"
+printf '%s\n' "$http_out" | grep -q "nilimap-http-ok"
+
+# 9b. Continuous watch mode check (2 quick rounds).
+watch_out=$("$tmp/nilimap" watch 127.0.0.1 --ports "$bport" --interval 30 --count 2)
+printf '%s\n' "$watch_out" | grep -q "baseline:"
+printf '%s\n' "$watch_out" | grep -q "no drift"
 
 # 10. Baseline drift diff check.
 python3 -c '
