@@ -1,0 +1,156 @@
+// Concurrent authorized TCP reachability and service banner inspector.
+import std.net;
+import std.os;
+import std.text;
+import std.thread;
+import protocols;
+
+pub struct PortResult {
+    port: u16,
+    open: bool,
+    latency_ms: int,
+    service: String,
+    banner: String,
+}
+
+func sanitize_banner(data: &Vec[u8]) -> String {
+    mut out = String.new();
+    for b in data {
+        if b == u8('\r') || b == u8('\n') {
+            break;
+        }
+        if b >= u8(32) && b <= u8(126) {
+            out.push_char(char(b));
+        } else {
+            out.push_char('.');
+        }
+    }
+    return out.trim();
+}
+
+func json_escape(s: str) -> String {
+    mut out = String.new();
+    for c in s.chars() {
+        if c == '"' { out.push("\\\""); }
+        else if c == '\\' { out.push("\\\\"); }
+        else if c == '\n' { out.push("\\n"); }
+        else if c == '\r' { out.push("\\r"); }
+        else if c == '\t' { out.push("\\t"); }
+        else { out.push_char(c); }
+    }
+    return out;
+}
+
+// Parse comma-separated ports and ranges like "22,80,8000-8005".
+pub func parse_ports(spec: str) -> Result[Vec[u16], String] {
+    if spec.trim() == "" {
+        return Err(String.from("empty port specification"));
+    }
+    mut out: Vec[u16] = Vec.new();
+    for part in spec.split(",") {
+        token = part.trim();
+        if token == "" {
+            return Err(f"invalid port token in '{spec}'");
+        }
+        match token.find("-") {
+            Some(dash) => {
+                start_s = token.slice(0, dash).trim();
+                end_s = token.slice(dash + 1, len(token)).trim();
+                match parse_int(&start_s) {
+                    Some(start) => {
+                        match parse_int(&end_s) {
+                            Some(end) => {
+                                if start < 1 || end > 65535 || start > end {
+                                    return Err(f"port range out of bounds: {token}");
+                                }
+                                for p in start..(end + 1) {
+                                    out.push(u16(p));
+                                }
+                            }
+                            None => { return Err(f"invalid range end: {token}"); }
+                        }
+                    }
+                    None => { return Err(f"invalid range start: {token}"); }
+                }
+            }
+            None => {
+                match parse_int(&token) {
+                    Some(p) => {
+                        if p < 1 || p > 65535 {
+                            return Err(f"port out of range: {p}");
+                        }
+                        out.push(u16(p));
+                    }
+                    None => { return Err(f"invalid port: {token}"); }
+                }
+            }
+        }
+    }
+    return Ok(out);
+}
+
+pub func probe_port(host: str, port: u16, timeout_ms: i32, grab_banner: bool) -> PortResult {
+    start = os.now_ms();
+    match net.tcp_connect_timeout(host, port, timeout_ms) {
+        Ok(stream) => {
+            latency = max(0, os.now_ms() - start);
+            mut banner = String.new();
+            using s = stream {
+                if grab_banner {
+                    banner_timeout = min(timeout_ms, i32(200));
+                    match s.read_timeout(128, banner_timeout) {
+                        Ok(bytes) => {
+                            if len(bytes) > 0 {
+                                banner = sanitize_banner(&bytes);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            service = protocols.identify_banner(port, &banner);
+            return PortResult { port: port, open: true, latency_ms: latency, service: service, banner: banner };
+        }
+        Err(_) => {
+            latency = max(0, os.now_ms() - start);
+            service = protocols.well_known_service(port);
+            return PortResult { port: port, open: false, latency_ms: latency, service: service, banner: String.new() };
+        }
+    }
+}
+
+pub func inspect_ports(host: str, ports: &Vec[u16], timeout_ms: i32, grab_banner: bool) -> Vec[PortResult] {
+    target = String.from(host);
+    mut copy: Vec[u16] = Vec.new();
+    for p in ports {
+        copy.push(p);
+    }
+    ikwid {
+        return thread.map(len(copy), func(i: int) -> PortResult {
+            return probe_port(&target, copy[i], timeout_ms, grab_banner);
+        });
+    }
+}
+
+pub func format_table(host: str, results: &Vec[PortResult]) -> String {
+    mut out = f"Nilimap authorized inspection report for {host}\n";
+    out.push("PORT\tSTATE\tLATENCY\tSERVICE\tBANNER\n");
+    for r in results {
+        state = if r.open { "open" } else { "closed" };
+        out.push(f"{r.port}\t{state}\t{r.latency_ms}ms\t{r.service}\t{r.banner}\n");
+    }
+    return out;
+}
+
+pub func format_json(host: str, results: &Vec[PortResult]) -> String {
+    mut out = f"{{\"host\":\"{json_escape(host)}\",\"results\":[";
+    mut first = true;
+    for r in results {
+        if !first { out.push(","); }
+        first = false;
+        open_str = if r.open { "true" } else { "false" };
+        out.push(f"{{\"port\":{r.port},\"open\":{open_str},\"latency_ms\":{r.latency_ms},\"service\":\"{json_escape(&r.service)}\",\"banner\":\"{json_escape(&r.banner)}\"}}");
+    }
+    out.push("]}");
+    return out;
+}

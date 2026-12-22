@@ -1,0 +1,152 @@
+// Nilimap: authorized network inventory, banner inspection, and protocol education CLI.
+import std.net;
+import std.http;
+import std.os;
+import protocols;
+import inspector;
+
+func usage() {
+    print("Nilimap — authorized network inventory & protocol learning CLI");
+    print("Usage:");
+    print("  nilimap help");
+    print("  nilimap learn [tcp|udp|dns|http|tls|ws|all]");
+    print("  nilimap dns <host>");
+    print("  nilimap http <url>");
+    print("  nilimap inspect <host> --ports <spec> [--timeout <ms>] [--banner] [--json]");
+}
+
+func run_dns(host: str) -> int {
+    match net.resolve(host, net.Family.Any) {
+        Ok(addrs) => {
+            print(f"DNS lookup for {host} ({len(addrs)} address(es)):");
+            for a in addrs {
+                print(f"  - {a}");
+            }
+            return 0;
+        }
+        Err(err) => {
+            os.eprint(err);
+            return 1;
+        }
+    }
+}
+
+func run_http(url: str) -> int {
+    headers: Vec[String] = Vec.new();
+    start = os.now_ms();
+    match http.get(url, &headers) {
+        Ok(res) => {
+            elapsed = max(0, os.now_ms() - start);
+            print(f"HTTP GET {url} -> {res.status} ({elapsed}ms, {len(res.body)} bytes)");
+            preview = if len(res.body) > 200 { res.body.slice(0, 200) } else { res.body.clone() };
+            if len(preview) > 0 {
+                print(preview);
+            }
+            return 0;
+        }
+        Err(err) => {
+            os.eprint(err);
+            return 1;
+        }
+    }
+}
+
+func run_inspect() -> int {
+    if arg_count() < 3 {
+        os.eprint("error: inspect requires <host>");
+        usage();
+        return 1;
+    }
+    host = arg(2);
+    mut port_spec = String.from("22,80,443,8080");
+    mut timeout_ms = i32(300);
+    mut grab_banner = false;
+    mut as_json = false;
+    mut i = 3;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--ports" && i + 1 < arg_count() {
+            port_spec = arg(i + 1);
+            i += 2;
+        } else if flag == "--timeout" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(ms) => {
+                    if ms < 1 {
+                        os.eprint("error: --timeout must be >= 1 ms");
+                        return 1;
+                    }
+                    timeout_ms = i32(ms);
+                }
+                None => {
+                    os.eprint("error: invalid --timeout value");
+                    return 1;
+                }
+            }
+            i += 2;
+        } else if flag == "--banner" {
+            grab_banner = true;
+            i += 1;
+        } else if flag == "--json" {
+            as_json = true;
+            i += 1;
+        } else {
+            os.eprint(f"error: unknown option '{flag}'");
+            return 1;
+        }
+    }
+    match inspector.parse_ports(&port_spec) {
+        Ok(ports) => {
+            results = inspector.inspect_ports(&host, &ports, timeout_ms, grab_banner);
+            if as_json {
+                print(inspector.format_json(&host, &results));
+            } else {
+                print(inspector.format_table(&host, &results));
+            }
+            return 0;
+        }
+        Err(err) => {
+            os.eprint(f"error: {err}");
+            return 1;
+        }
+    }
+}
+
+func main() -> int {
+    if arg_count() < 2 {
+        usage();
+        return 0;
+    }
+    cmd = arg(1);
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        usage();
+        return 0;
+    }
+    if cmd == "learn" {
+        topic = if arg_count() >= 3 { arg(2) } else { String.from("all") };
+        if !protocols.print_guide(&topic) {
+            os.eprint(f"error: unknown protocol topic '{topic}'");
+            return 1;
+        }
+        return 0;
+    }
+    if cmd == "dns" {
+        if arg_count() < 3 {
+            os.eprint("error: dns requires <host>");
+            return 1;
+        }
+        return run_dns(arg(2));
+    }
+    if cmd == "http" {
+        if arg_count() < 3 {
+            os.eprint("error: http requires <url>");
+            return 1;
+        }
+        return run_http(arg(2));
+    }
+    if cmd == "inspect" || cmd == "scan" {
+        return run_inspect();
+    }
+    os.eprint(f"error: unknown command '{cmd}'");
+    usage();
+    return 1;
+}
