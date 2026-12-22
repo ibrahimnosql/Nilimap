@@ -212,7 +212,10 @@ func run_tls() -> int {
     print(f"  KeyBits : {td.key_bits}");
     print(f"  Subject : {td.subject}");
     print(f"  Issuer  : {td.issuer}");
+    if td.not_before != "" { print(f"  NotBfr  : {td.not_before}"); }
     if td.not_after != "" { print(f"  Expires : {td.not_after}"); }
+    if td.san != "" { print(f"  SAN     : {td.san}"); }
+    if td.sha256_fp != "" { print(f"  SHA256  : {td.sha256_fp}"); }
     if td.self_signed { print("  Note    : self-signed certificate"); }
     if td.weak_tls { print("  WARNING : deprecated TLS version negotiated!"); }
     return 0;

@@ -216,7 +216,10 @@ tls_out=$("$tmp/nilimap" tls 127.0.0.1 "$tport" --ca "$tmp/cert.pem" --timeout 2
 printf '%s\n' "$tls_out" | grep -q "TLS handshake OK"
 printf '%s\n' "$tls_out" | grep -q "Cipher"
 printf '%s\n' "$tls_out" | grep -q "KeyBits : 2048"
+printf '%s\n' "$tls_out" | grep -q "NotBfr  :"
 printf '%s\n' "$tls_out" | grep -q "Expires :"
+printf '%s\n' "$tls_out" | grep -q "SAN     :.*DNS:localhost"
+printf '%s\n' "$tls_out" | grep -q "SHA256  :"
 printf '%s\n' "$tls_out" | grep -q "CN=127.0.0.1"
 printf '%s\n' "$tls_out" | grep -q "self-signed certificate"
 
@@ -419,5 +422,41 @@ printf '%s\n' "$audit_out" | grep -q "/.well-known/security.txt present"
 printf '%s\n' "$audit_out" | grep -q "Grade: A+"
 kill "$apid" 2>/dev/null || true; wait "$apid" 2>/dev/null || true
 
+# 17. SMTP EHLO / STARTTLS capability probe check.
+python3 - "$tmp/smtp_port" <<'PY' &
+import socket, sys, time
+pfile = sys.argv[1]
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(8)
+open(pfile, "w").write(f"{s.getsockname()[1]}\n")
+end = time.time() + 5
+while time.time() < end:
+    try:
+        s.settimeout(0.5)
+        c, _ = s.accept()
+        c.sendall(b"220 mail.nilimap.local ESMTP Ready\r\n")
+        c.settimeout(0.3)
+        try:
+            req = c.recv(256)
+            if req.upper().startswith(b"EHLO"):
+                c.sendall(b"250-mail.nilimap.local\r\n250-STARTTLS\r\n250 OK\r\n")
+        except Exception:
+            pass
+        c.close()
+    except Exception:
+        pass
+PY
+smid=$!
+tries=0
+while [ ! -s "$tmp/smtp_port" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+smport=$(cat "$tmp/smtp_port")
+smtp_json=$("$tmp/nilimap" scan 127.0.0.1 -p "$smport" --banner --open-only --format json)
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+r = d["results"][0]
+assert r["service"] == "smtp" and "[STARTTLS]" in r["banner"], r
+' "$smtp_json"
+kill "$smid" 2>/dev/null || true; wait "$smid" 2>/dev/null || true
+
 kill "$bpid" "$hpid" "$upid" "$tpid" 2>/dev/null || true; wait "$bpid" 2>/dev/null || true
-printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509 self-signed, HTTP audit Grade A+, SSH, MySQL, PostgreSQL, UDP, 8 formats incl. HTML/XML, rate limit, DNS PTR/SRV, ping, cidr, diff, lab)\n'
+printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509 SAN+SHA256+self-signed, SMTP STARTTLS, HTTP audit Grade A+, SSH, MySQL, PostgreSQL, UDP, 8 formats, rate limit, DNS PTR/SRV, ping, cidr, diff, lab)\n'

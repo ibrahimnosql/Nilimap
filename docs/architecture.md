@@ -31,7 +31,8 @@ Only confirmed-open ports enter Phase 2, running concurrently across CPU cores v
 - **Passive banner grabbing**: SSH, SMTP, FTP, IMAP, POP3, VNC.
 - **Database protocol dissection**: **MySQL Handshake v10** (extracts server version string from protocol `0x0a` greeting) and **PostgreSQL v3 SSLRequest** (`0x04d2162f`, distinguishes TLS-enabled `'S'` vs cleartext `'N'`).
 - **Active protocol probes**: Redis (`PING`), Memcached (`version`), HTTP/HTTPS.
-- **OpenSSL TLS / X.509**: Protocol version, cipher suite, public key size (`EVP_PKEY_get_bits`), expiry timestamp (`X509_get0_notAfter` / `ASN1_TIME_print`), Subject, Issuer, weak TLS warning, and optional CA/SNI verification.
+- **OpenSSL TLS / X.509**: Protocol version, cipher suite, public key size (`EVP_PKEY_get_bits`), validity (`NotBefore`/`NotAfter`), Subject Alternative Names (`X509_get_ext_by_NID` / `X509V3_EXT_print`), **SHA-256 certificate fingerprint** (`X509_digest`), Subject, Issuer, `self-signed` detection, weak TLS warning, and optional CA/SNI verification.
+- **SMTP `EHLO` / `STARTTLS`**: Sends `EHLO` after a `220` greeting on SMTP ports to detect advertised `STARTTLS` support.
 - **`httpstat`-style timing breakdown**: Measures `DNS`, `TCP`, `TLS`, `TTFB`, and `Total` milliseconds plus `<title>`, `Server`, `X-Powered-By`, and security headers (`HSTS`, `CSP`, `XFO`, `XCTO`).
 
 ## Reporting & Utilities

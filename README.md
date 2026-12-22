@@ -22,6 +22,10 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 
 ![Nilimap Interactive HTML Report](assets/nilimap-report.png)
 
+## HTTP Security Audit, X.509 SAN/SHA-256 & TCP Ping
+
+![Nilimap Security Audit, X.509 SAN/SHA-256 & TCP Ping](assets/nilimap-audit.png)
+
 ## Observed Local Benchmarks (Linux x86-64 loopback, `-O3`)
 
 ### Full 65,535 ports (`127.0.0.1:1-65535`)
@@ -126,7 +130,7 @@ checks the wire output without running an inventory scan.
 | `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`) |
 | `audit` | HTTP/HTTPS security posture auditor (redirect chain, HSTS/CSP/XFO/XCTO, cookie flags, `security.txt`/`robots.txt`, grade `A+`..`F`) |
 | `http` | `httpstat`-style HTTP timing breakdown + `<title>` + security headers |
-| `tls` | Deep OpenSSL TLS/X.509 inspection (`protocol`, `cipher`, `KeyBits`, `Expires`, CA/SNI verify) |
+| `tls` | Deep OpenSSL TLS/X.509 inspection (`protocol`, `cipher`, `KeyBits`, `NotBfr`, `Expires`, `SAN`, `SHA256`, `self-signed`, CA/SNI verify) |
 | `udp` | Authorized UDP probe helper |
 | `dns` | Hostname resolver |
 | `diff` | Compare two JSON scan snapshots (`added` / `removed` / `changed`) |
