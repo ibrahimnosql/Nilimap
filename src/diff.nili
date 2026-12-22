@@ -1,0 +1,75 @@
+// Compare two Nilimap JSON snapshots to detect opened, closed, or changed services.
+import std.json;
+
+struct OpenEntry {
+    key: String,
+    service: String,
+    banner: String,
+}
+
+func load_open_entries(path: str) -> Result[Vec[OpenEntry], String] {
+    raw = read_file(path)?;
+    doc = json.parse(&raw)?;
+    mut out: Vec[OpenEntry] = Vec.new();
+    match json.count_at(&doc, "results") {
+        Some(count) => {
+            for i in 0..count {
+                prefix = f"results.{i}";
+                mut is_open = false;
+                match json.bool_at(&doc, f"{prefix}.open") {
+                    Some(v) => { is_open = v; }
+                    None => {}
+                }
+                if !is_open { continue; }
+                host = json.text_at(&doc, f"{prefix}.host").unwrap();
+                port = json.int_at(&doc, f"{prefix}.port").unwrap();
+                service = json.text_at(&doc, f"{prefix}.service").unwrap();
+                banner = json.text_at(&doc, f"{prefix}.banner").unwrap();
+                out.push(OpenEntry { key: f"{host}:{port}", service: service, banner: banner });
+            }
+        }
+        None => {
+            return Err(f"snapshot '{path}' is missing 'results' list");
+        }
+    }
+    return Ok(out);
+}
+
+func find_entry(entries: &Vec[OpenEntry], key: str) -> int {
+    for i in 0..len(entries) {
+        if entries[i].key == key {
+            return i;
+        }
+    }
+    return -1;
+}
+
+pub func diff_reports(old_path: str, new_path: str) -> Result[String, String] {
+    old_entries = load_open_entries(old_path)?;
+    new_entries = load_open_entries(new_path)?;
+    mut lines: Vec[String] = Vec.new();
+
+    for n in new_entries {
+        idx = find_entry(&old_entries, &n.key);
+        if idx < 0 {
+            lines.push(f"+ OPENED: {n.key} ({n.service}) {n.banner}");
+        } else if old_entries[idx].banner != n.banner {
+            lines.push(f"~ CHANGED: {n.key} ({n.service}) '{old_entries[idx].banner}' -> '{n.banner}'");
+        }
+    }
+    for o in old_entries {
+        if find_entry(&new_entries, &o.key) < 0 {
+            lines.push(f"- CLOSED: {o.key} ({o.service})");
+        }
+    }
+
+    if len(lines) == 0 {
+        return Ok(String.from("No drift detected."));
+    }
+    mut out = String.new();
+    for i in 0..len(lines) {
+        if i > 0 { out.push("\n"); }
+        out.push(lines[i].clone());
+    }
+    return Ok(out);
+}

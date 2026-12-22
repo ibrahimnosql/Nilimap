@@ -1,24 +1,46 @@
-// Nilimap: authorized network inventory, banner inspection, and protocol education CLI.
+// Nilimap: fast RustScan-style native Nili network inventory, protocol inspector & learning lab.
 import std.net;
+import std.tls;
 import std.http;
 import std.os;
+import targets;
 import protocols;
-import inspector;
+import scanner;
+import diff;
+
+VERSION = "0.2.0";
 
 func usage() {
-    print("Nilimap — authorized network inventory & protocol learning CLI");
+    print(f"Nilimap {VERSION} — authorized network inventory & protocol education CLI");
     print("Usage:");
-    print("  nilimap help");
-    print("  nilimap learn [tcp|udp|dns|http|tls|ws|all]");
+    print("  nilimap scan <target> [options]       (alias: inspect)");
+    print("      --ports <spec>                    e.g. 22,80,8000-8010");
+    print("      --preset <web|db|infra|common|all>");
+    print("      --targets-file <path>             One host/CIDR/range per line");
+    print("      --timeout <ms>                    Per-probe deadline (default: 300)");
+    print("      --batch-size <n>                  Concurrent batch size (default: 64)");
+    print("      --retries <n>                     Retries on failure (default: 0)");
+    print("      --banner                          Read passive service banner");
+    print("      --http-probe                      Send HTTP HEAD / Redis PING probe");
+    print("      --open-only                       Show only open ports");
+    print("      --format <table|json|csv|md>      Output format (default: table)");
+    print("      --json                            Shortcut for --format json");
+    print("      --out <file>                      Write report to file");
+    print("  nilimap udp <host> <port> [--data <text>] [--timeout <ms>]");
+    print("  nilimap tls <host> <port> [--ca <file>] [--timeout <ms>]");
     print("  nilimap dns <host>");
-    print("  nilimap http <url>");
-    print("  nilimap inspect <host> --ports <spec> [--timeout <ms>] [--banner] [--json]");
+    print("  nilimap http <url> [--ca <file>]");
+    print("  nilimap diff <baseline.json> <current.json>");
+    print("  nilimap learn [tcp|udp|dns|http|tls|ws|cidr|all]");
+    print("  nilimap version | help");
 }
 
 func run_dns(host: str) -> int {
+    start = os.now_ms();
     match net.resolve(host, net.Family.Any) {
         Ok(addrs) => {
-            print(f"DNS lookup for {host} ({len(addrs)} address(es)):");
+            elapsed = max(0, os.now_ms() - start);
+            print(f"DNS lookup for {host} ({len(addrs)} address(es), {elapsed}ms):");
             for a in addrs {
                 print(f"  - {a}");
             }
@@ -31,16 +53,95 @@ func run_dns(host: str) -> int {
     }
 }
 
-func run_http(url: str) -> int {
+func run_http() -> int {
+    if arg_count() < 3 {
+        os.eprint("error: http requires <url>");
+        return 1;
+    }
+    url = arg(2);
+    mut ca_file = String.new();
+    mut i = 3;
+    while i < arg_count() {
+        if arg(i) == "--ca" && i + 1 < arg_count() {
+            ca_file = arg(i + 1);
+            i += 2;
+        } else {
+            os.eprint(f"error: unknown http option '{arg(i)}'");
+            return 1;
+        }
+    }
     headers: Vec[String] = Vec.new();
     start = os.now_ms();
-    match http.get(url, &headers) {
-        Ok(res) => {
+    res = if ca_file == "" {
+        http.get(&url, &headers)
+    } else {
+        http.request_with_ca("GET", &url, &headers, "", &ca_file, i32(10000))
+    };
+    match res {
+        Ok(r) => {
             elapsed = max(0, os.now_ms() - start);
-            print(f"HTTP GET {url} -> {res.status} ({elapsed}ms, {len(res.body)} bytes)");
-            preview = if len(res.body) > 200 { res.body.slice(0, 200) } else { res.body.clone() };
-            if len(preview) > 0 {
-                print(preview);
+            print(f"HTTP GET {url} -> {r.status} ({elapsed}ms, {len(r.body)} bytes)");
+            preview = if len(r.body) > 256 { r.body.slice(0, 256) } else { r.body.clone() };
+            if len(preview) > 0 { print(preview); }
+            return 0;
+        }
+        Err(err) => {
+            os.eprint(err);
+            return 1;
+        }
+    }
+}
+
+func run_tls() -> int {
+    if arg_count() < 4 {
+        os.eprint("error: tls requires <host> <port>");
+        return 1;
+    }
+    host = arg(2);
+    mut port = u16(443);
+    match parse_int(arg(3)) {
+        Some(p) => {
+            if p < 1 || p > 65535 {
+                os.eprint("error: port out of range");
+                return 1;
+            }
+            port = u16(p);
+        }
+        None => {
+            os.eprint("error: invalid port");
+            return 1;
+        }
+    }
+    mut ca_file = String.new();
+    mut timeout_ms = i32(5000);
+    mut i = 4;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--ca" && i + 1 < arg_count() {
+            ca_file = arg(i + 1);
+            i += 2;
+        } else if flag == "--timeout" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(ms) => { timeout_ms = i32(ms); }
+                None => { os.eprint("error: invalid --timeout"); return 1; }
+            }
+            i += 2;
+        } else {
+            os.eprint(f"error: unknown tls option '{flag}'");
+            return 1;
+        }
+    }
+    start = os.now_ms();
+    conn = if ca_file == "" {
+        tls.connect(&host, port, timeout_ms)
+    } else {
+        tls.connect_with_ca(&host, port, &ca_file, timeout_ms)
+    };
+    match conn {
+        Ok(stream) => {
+            elapsed = max(0, os.now_ms() - start);
+            using s = stream {
+                print(f"TLS handshake OK -> {s.peer()}:{port} (verified, {elapsed}ms)");
             }
             return 0;
         }
@@ -51,64 +152,196 @@ func run_http(url: str) -> int {
     }
 }
 
-func run_inspect() -> int {
-    if arg_count() < 3 {
-        os.eprint("error: inspect requires <host>");
-        usage();
+func run_udp() -> int {
+    if arg_count() < 4 {
+        os.eprint("error: udp requires <host> <port>");
         return 1;
     }
     host = arg(2);
-    mut port_spec = String.from("22,80,443,8080");
+    mut port = u16(0);
+    match parse_int(arg(3)) {
+        Some(p) => {
+            if p < 1 || p > 65535 {
+                os.eprint("error: port out of range");
+                return 1;
+            }
+            port = u16(p);
+        }
+        None => {
+            os.eprint("error: invalid port");
+            return 1;
+        }
+    }
+    mut payload = String.from("nilimap");
+    mut timeout_ms = i32(500);
+    mut i = 4;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--data" && i + 1 < arg_count() {
+            payload = arg(i + 1);
+            i += 2;
+        } else if flag == "--timeout" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(ms) => { timeout_ms = i32(ms); }
+                None => { os.eprint("error: invalid --timeout"); return 1; }
+            }
+            i += 2;
+        } else {
+            os.eprint(f"error: unknown udp option '{flag}'");
+            return 1;
+        }
+    }
+    res = scanner.probe_udp(&host, port, &payload, timeout_ms);
+    print(f"UDP {res.host}:{res.port} -> {res.state} ({res.latency_ms}ms) service={res.service} banner={res.banner}");
+    return 0;
+}
+
+func run_scan() -> int {
+    mut target_spec = String.new();
+    mut targets_file = String.new();
+    mut port_spec = String.new();
+    mut preset_name = String.from("common");
     mut timeout_ms = i32(300);
+    mut batch_size = 64;
+    mut retries = 0;
     mut grab_banner = false;
-    mut as_json = false;
-    mut i = 3;
+    mut http_probe = false;
+    mut open_only = false;
+    mut fmt = String.from("table");
+    mut out_file = String.new();
+
+    mut i = 2;
     while i < arg_count() {
         flag = arg(i);
         if flag == "--ports" && i + 1 < arg_count() {
             port_spec = arg(i + 1);
             i += 2;
+        } else if flag == "--preset" && i + 1 < arg_count() {
+            preset_name = arg(i + 1);
+            i += 2;
+        } else if flag == "--targets-file" && i + 1 < arg_count() {
+            targets_file = arg(i + 1);
+            i += 2;
         } else if flag == "--timeout" && i + 1 < arg_count() {
             match parse_int(arg(i + 1)) {
                 Some(ms) => {
-                    if ms < 1 {
-                        os.eprint("error: --timeout must be >= 1 ms");
-                        return 1;
-                    }
+                    if ms < 1 { os.eprint("error: --timeout must be >= 1"); return 1; }
                     timeout_ms = i32(ms);
                 }
-                None => {
-                    os.eprint("error: invalid --timeout value");
-                    return 1;
+                None => { os.eprint("error: invalid --timeout"); return 1; }
+            }
+            i += 2;
+        } else if flag == "--batch-size" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(n) => {
+                    if n < 1 { os.eprint("error: --batch-size must be >= 1"); return 1; }
+                    batch_size = n;
                 }
+                None => { os.eprint("error: invalid --batch-size"); return 1; }
+            }
+            i += 2;
+        } else if flag == "--retries" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(n) => {
+                    if n < 0 { os.eprint("error: --retries must be >= 0"); return 1; }
+                    retries = n;
+                }
+                None => { os.eprint("error: invalid --retries"); return 1; }
             }
             i += 2;
         } else if flag == "--banner" {
             grab_banner = true;
             i += 1;
+        } else if flag == "--http-probe" {
+            http_probe = true;
+            i += 1;
+        } else if flag == "--open-only" {
+            open_only = true;
+            i += 1;
         } else if flag == "--json" {
-            as_json = true;
+            fmt = String.from("json");
+            i += 1;
+        } else if flag == "--format" && i + 1 < arg_count() {
+            fmt = arg(i + 1);
+            i += 2;
+        } else if flag == "--out" && i + 1 < arg_count() {
+            out_file = arg(i + 1);
+            i += 2;
+        } else if !flag.starts_with("-") && target_spec == "" {
+            target_spec = flag;
             i += 1;
         } else {
             os.eprint(f"error: unknown option '{flag}'");
             return 1;
         }
     }
-    match inspector.parse_ports(&port_spec) {
-        Ok(ports) => {
-            results = inspector.inspect_ports(&host, &ports, timeout_ms, grab_banner);
-            if as_json {
-                print(inspector.format_json(&host, &results));
-            } else {
-                print(inspector.format_table(&host, &results));
-            }
-            return 0;
+
+    mut hosts: Vec[String] = Vec.new();
+    if targets_file != "" {
+        match targets.load_targets_file(&targets_file) {
+            Ok(loaded) => { hosts = loaded; }
+            Err(err) => { os.eprint(f"error: {err}"); return 1; }
         }
-        Err(err) => {
-            os.eprint(f"error: {err}");
-            return 1;
+    } else if target_spec != "" {
+        match targets.expand_targets(&target_spec) {
+            Ok(expanded) => { hosts = expanded; }
+            Err(err) => { os.eprint(f"error: {err}"); return 1; }
+        }
+    } else {
+        os.eprint("error: scan requires <target> or --targets-file <path>");
+        return 1;
+    }
+
+    mut ports: Vec[u16] = Vec.new();
+    if port_spec != "" {
+        match targets.parse_ports(&port_spec) {
+            Ok(parsed) => { ports = parsed; }
+            Err(err) => { os.eprint(f"error: {err}"); return 1; }
+        }
+    } else {
+        match targets.preset_ports(&preset_name) {
+            Ok(preset) => { ports = preset; }
+            Err(err) => { os.eprint(f"error: {err}"); return 1; }
         }
     }
+
+    cfg = scanner.ScanConfig {
+        timeout_ms: timeout_ms,
+        batch_size: batch_size,
+        retries: retries,
+        grab_banner: grab_banner,
+        http_probe: http_probe,
+        open_only: open_only,
+    };
+    summary = scanner.scan_tcp(&hosts, &ports, &cfg);
+    mut output = String.new();
+    if fmt == "json" {
+        output = scanner.format_json(&summary);
+    } else if fmt == "csv" {
+        output = scanner.format_csv(&summary);
+    } else if fmt == "md" || fmt == "markdown" {
+        output = scanner.format_markdown(&summary);
+    } else if fmt == "table" {
+        output = scanner.format_table(&summary);
+    } else {
+        os.eprint(f"error: unknown format '{fmt}' (use: table, json, csv, md)");
+        return 1;
+    }
+
+    if out_file != "" {
+        match write_file(&out_file, &output) {
+            Ok(_) => {
+                print(f"wrote report to {out_file}");
+            }
+            Err(err) => {
+                os.eprint(f"error: {err}");
+                return 1;
+            }
+        }
+    } else {
+        print(output);
+    }
+    return 0;
 }
 
 func main() -> int {
@@ -119,6 +352,10 @@ func main() -> int {
     cmd = arg(1);
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         usage();
+        return 0;
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        print(f"nilimap {VERSION}");
         return 0;
     }
     if cmd == "learn" {
@@ -137,14 +374,26 @@ func main() -> int {
         return run_dns(arg(2));
     }
     if cmd == "http" {
-        if arg_count() < 3 {
-            os.eprint("error: http requires <url>");
+        return run_http();
+    }
+    if cmd == "tls" {
+        return run_tls();
+    }
+    if cmd == "udp" {
+        return run_udp();
+    }
+    if cmd == "diff" {
+        if arg_count() < 4 {
+            os.eprint("error: diff requires <baseline.json> <current.json>");
             return 1;
         }
-        return run_http(arg(2));
+        match diff.diff_reports(arg(2), arg(3)) {
+            Ok(report) => { print(report); return 0; }
+            Err(err) => { os.eprint(f"error: {err}"); return 1; }
+        }
     }
-    if cmd == "inspect" || cmd == "scan" {
-        return run_inspect();
+    if cmd == "scan" || cmd == "inspect" {
+        return run_scan();
     }
     os.eprint(f"error: unknown command '{cmd}'");
     usage();
