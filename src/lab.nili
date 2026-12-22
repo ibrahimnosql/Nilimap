@@ -9,27 +9,49 @@ func to_bytes(s: str) -> Vec[u8] {
     return out;
 }
 
+struct ReadTrace {
+    bytes: Vec[u8],
+    reads: int,
+}
+
+func read_to_eof(stream: &net.TcpStream, read_size: int) -> ReadTrace {
+    mut trace = ReadTrace { bytes: Vec.new(), reads: 0 };
+    while true {
+        // The writing peer has already called SHUT_WR; a zero-byte read ends this direction.
+        piece = stream.read_timeout(read_size, i32(1000)).unwrap();
+        if len(piece) == 0 { break; }
+        trace.reads += 1;
+        for b in piece { trace.bytes.push(b); }
+    }
+    return trace;
+}
+
 func lab_tcp() {
     print("=== LIVE LAB: TCP 3-Way Handshake, Byte Stream & Half-Close ===");
     using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
         port = listener.local_addr().port;
         print(f"1. [server] LISTEN 127.0.0.1:{port}");
         using client = net.tcp_connect_timeout("127.0.0.1", port, i32(1000)).unwrap() {
-            print(f"2. [client] CONNECT -> SYN/SYN-ACK/ACK complete (local port {client.local_addr().port})");
+            print(f"2. [client] CONNECT established (local port {client.local_addr().port})");
             using server = listener.accept_timeout(i32(1000)).unwrap() {
                 print(f"3. [server] ACCEPT peer {server.peer_addr().to_string()}");
-                payload = to_bytes("SYN-DATA");
-                sent = client.write_all(&payload, i32(1000)).unwrap();
-                print(f"4. [client] SEND {sent} bytes: \"SYN-DATA\"");
-                got = server.read_timeout(64, i32(1000)).unwrap();
-                print(f"5. [server] RECV {len(got)} bytes: \"{text.from_bytes(&got).unwrap()}\"");
+                sent = client.write_all(&to_bytes("request"), i32(1000)).unwrap();
+                print(f"4. [client] SEND {sent} bytes");
                 client.shutdown_write().unwrap();
-                print("6. [client] SHUT_WR (sends TCP FIN)");
-                eof = server.read_timeout(64, i32(1000)).unwrap();
-                print(f"7. [server] RECV {len(eof)} bytes -> EOF (clean half-close)");
+                print("5. [client] SHUT_WR");
+                request = read_to_eof(&server, 3);
+                print(f"6. [server] \"{text.from_bytes(&request.bytes).unwrap()}\" across {request.reads} reads, then EOF");
+
+                // EOF applies to one direction. The server can still send the reply.
+                sent_reply = server.write_all(&to_bytes("reply"), i32(1000)).unwrap();
+                print(f"7. [server] SEND {sent_reply} bytes after receiving EOF");
+                server.shutdown_write().unwrap();
+                print("8. [server] SHUT_WR");
+                response = read_to_eof(&client, 3);
+                print(f"9. [client] \"{text.from_bytes(&response.bytes).unwrap()}\" across {response.reads} reads, then EOF");
             }
         }
-        print("8. [both]   CLOSE via `using` guards (zero FD leaks)");
+        print("10. [both] sockets closed by `using`");
     }
 }
 
@@ -69,18 +91,11 @@ func lab_http() {
                 http.write_chunked_end(&server, i32(1000)).unwrap();
                 server.shutdown_write().unwrap();
                 print("3. [server] finished the chunked response and closed its write side");
-                mut response: Vec[u8] = Vec.new();
-                mut reads = 0;
                 // Deliberately use a small read size. TCP does not preserve write or chunk boundaries.
-                while true {
-                    piece = client.read_timeout(5, i32(1000)).unwrap();
-                    if len(piece) == 0 { break; }
-                    reads += 1;
-                    for b in piece { response.push(b); }
-                }
-                print(f"4. [client] <- {len(response)} wire bytes across {reads} reads, then EOF");
+                response = read_to_eof(&client, 5);
+                print(f"4. [client] <- {len(response.bytes)} wire bytes across {response.reads} reads, then EOF");
                 print("5. [client] actual response:");
-                print(text.from_bytes(&response).unwrap());
+                print(text.from_bytes(&response.bytes).unwrap());
             }
         }
     }

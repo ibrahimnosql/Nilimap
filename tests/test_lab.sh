@@ -11,12 +11,13 @@ cp "$root/src/lab.nili" "$tmp/src/lab.nili"
 cat > "$tmp/lesson.nili" <<'NILI'
 import src.lab;
 func main() {
-    if !lab.run_lab("http") { panic("HTTP lesson not found"); }
+    if !lab.run_lab(arg(1)) { panic("lab lesson not found"); }
 }
 NILI
 "$nili" build "$tmp/lesson.nili" -o "$tmp/lesson"
-timeout 10 "$tmp/lesson" > "$tmp/wire.txt"
-python3 - "$tmp/wire.txt" <<'PY'
+timeout 10 "$tmp/lesson" tcp > "$tmp/tcp.txt"
+timeout 10 "$tmp/lesson" http > "$tmp/wire.txt"
+python3 - "$tmp/wire.txt" "$tmp/tcp.txt" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -35,4 +36,12 @@ assert delimiter and head.split(b'\r\n', 1)[0] == b'HTTP/1.1 200 OK', wire
 assert head.lower().split(b'\r\n').count(b'transfer-encoding: chunked') == 1, head
 assert chunks == b'6\r\nhello-\r\n7\r\nchunked\r\n0\r\n\r\n', chunks
 print('Nilimap HTTP lab: real chunked response reassembled across short TCP reads')
+
+trace = Path(sys.argv[2]).read_text()
+request = re.search(r'\[server\] "request" across (\d+) reads, then EOF', trace)
+reply = re.search(r'\[client\] "reply" across (\d+) reads, then EOF', trace)
+sent = '[server] SEND 5 bytes after receiving EOF'
+assert request and reply and int(request[1]) >= 3 and int(reply[1]) >= 2, trace
+assert trace.index('[client] SHUT_WR') < request.start() < trace.index(sent) < trace.index('[server] SHUT_WR') < reply.start(), trace
+print('Nilimap TCP lab: short reads and reply after client half-close')
 PY

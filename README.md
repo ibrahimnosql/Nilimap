@@ -65,6 +65,8 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 
 ![Nilimap RFC 1035 DNS Dissector & Live Lab](assets/nilimap-protocol-lab.png)
 
+`./build/nilimap lab tcp` shows each side reading through EOF and the server
+replying after the client closes only its write side.
 `./build/nilimap lab http` uses an ephemeral loopback listener and prints the actual
 chunked HTTP response. It intentionally reads at most five bytes at a time to show
 that TCP read boundaries need not match HTTP chunk boundaries. `make test-lab`
