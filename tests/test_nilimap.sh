@@ -458,5 +458,90 @@ assert r["service"] == "smtp" and "[STARTTLS]" in r["banner"], r
 ' "$smtp_json"
 kill "$smid" 2>/dev/null || true; wait "$smid" 2>/dev/null || true
 
+# 18. DNS TC=1 -> TCP fallback & MQTT 3.1.1 CONNACK probe checks.
+python3 - "$tmp/tc_port" "$tmp/mqtt_port" <<'PY' &
+import socket, struct, sys, threading, time
+tc_file, mq_file = sys.argv[1], sys.argv[2]
+
+udp_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp_s.bind(("127.0.0.1", 0))
+dn_port = udp_s.getsockname()[1]
+tcp_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tcp_s.bind(("127.0.0.1", dn_port))
+tcp_s.listen(4)
+
+def serve_udp_tc():
+    while True:
+        try:
+            data, addr = udp_s.recvfrom(512)
+            tid = data[:2]
+            q_end = data.index(b"\x00", 12) + 5
+            # Flags 0x8380 => QR=1, TC=1 (truncated!), RA=1
+            udp_s.sendto(tid + b"\x83\x80\x00\x01\x00\x00\x00\x00\x00\x00" + data[12:q_end], addr)
+        except Exception:
+            break
+
+def serve_tcp_dns():
+    while True:
+        try:
+            c, _ = tcp_s.accept()
+            hdr = c.recv(2)
+            mlen = struct.unpack("!H", hdr)[0]
+            data = c.recv(mlen)
+            tid = data[:2]
+            q_end = data.index(b"\x00", 12) + 5
+            txt = b"v=spf1 include:nilimap.local ~all"
+            rd = bytes([len(txt)]) + txt
+            ans = b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 120, len(rd)) + rd
+            reply = tid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + data[12:q_end] + ans
+            c.sendall(struct.pack("!H", len(reply)) + reply)
+            c.close()
+        except Exception:
+            break
+
+mq_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+mq_s.bind(("127.0.0.1", 0))
+mq_s.listen(8)
+mq_port = mq_s.getsockname()[1]
+
+def serve_mqtt():
+    while True:
+        try:
+            c, _ = mq_s.accept()
+            c.settimeout(0.4)
+            try:
+                pkt = c.recv(64)
+                if len(pkt) >= 8 and pkt[0] == 0x10 and b"MQTT" in pkt:
+                    c.sendall(b"\x20\x02\x00\x00")
+            except Exception:
+                pass
+            c.close()
+        except Exception:
+            break
+
+for fn in (serve_udp_tc, serve_tcp_dns, serve_mqtt):
+    threading.Thread(target=fn, daemon=True).start()
+open(tc_file, "w").write(f"{dn_port}\n")
+open(mq_file, "w").write(f"{mq_port}\n")
+time.sleep(6)
+PY
+tcpid=$!
+tries=0
+while [ ! -s "$tmp/mqtt_port" ] && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+tcport=$(cat "$tmp/tc_port")
+mqport=$(cat "$tmp/mqtt_port")
+
+tc_out=$("$tmp/nilimap" dns-wire 127.0.0.1 nilimap.local --port "$tcport" --type TXT --timeout 2000)
+printf '%s\n' "$tc_out" | grep -q "transport=tcp"
+printf '%s\n' "$tc_out" | grep -q "v=spf1 include:nilimap.local"
+
+mq_json=$("$tmp/nilimap" scan 127.0.0.1 -p "$mqport" --banner --open-only --format json)
+python3 -c '
+import json, sys
+r = json.loads(sys.argv[1])["results"][0]
+assert r["service"] == "mqtt" and "MQTT 3.1.1" in r["banner"], r
+' "$mq_json"
+kill "$tcpid" 2>/dev/null || true; wait "$tcpid" 2>/dev/null || true
+
 kill "$bpid" "$hpid" "$upid" "$tpid" 2>/dev/null || true; wait "$bpid" 2>/dev/null || true
-printf 'Nilimap full suite passed (204-port epoll scan, TLS/X.509 SAN+SHA256+self-signed, SMTP STARTTLS, HTTP audit Grade A+, SSH, MySQL, PostgreSQL, UDP, 8 formats, rate limit, DNS PTR/SRV, ping, cidr, diff, lab)\n'
+printf 'Nilimap full suite passed (204-port epoll, TLS SAN+SHA256+self-signed, SMTP STARTTLS, MQTT, HTTP audit A+, SSH, MySQL, PostgreSQL, DNS TCP fallback+PTR/SRV, 8 formats, rate limit, ping, cidr, diff, lab)\n'

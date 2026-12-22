@@ -45,7 +45,7 @@ Only confirmed-open ports enter Phase 2, running concurrently across CPU cores v
 
 ## Native Protocol Education & Diagnostics
 
-- **`src/dns_wire.nili`**: Hand-written RFC 1035 binary DNS packet encoder/decoder supporting `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`, and `0xC0` compression pointers.
+- **`src/dns_wire.nili`**: Hand-written RFC 1035 binary DNS packet encoder/decoder supporting `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`, `0xC0` compression pointers, and automatic **TCP fallback** (`TC=1`, RFC 1035 Section 4.2.2).
 - **`src/lab.nili`**: Live loopback protocol demonstrations (`tcp`, `udp`, `http`, `ws`, `all`).
 - **`src/protocols.nili`**: Offline ASCII protocol guides (`learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]`).
 - **`src/diff.nili`**: JSON snapshot comparison (`diff baseline.json current.json`) and continuous drift monitoring (`watch`).

@@ -607,6 +607,33 @@ func probe_smtp_starttls(host: str, port: u16, timeout_ms: i32) -> bool {
     return false;
 }
 
+func probe_mqtt(host: str, port: u16, timeout_ms: i32) -> String {
+    // Minimal MQTT 3.1.1 CONNECT packet (16 bytes) -> expects CONNACK (0x20 0x02 .. ..)
+    match net.tcp_connect_timeout(host, port, timeout_ms) {
+        Ok(stream) => {
+            using s = stream {
+                mut pkt: Vec[u8] = Vec.new();
+                pkt.push(u8(0x10)); pkt.push(u8(0x0e));
+                pkt.push(u8(0x00)); pkt.push(u8(0x04));
+                pkt.push(u8('M')); pkt.push(u8('Q')); pkt.push(u8('T')); pkt.push(u8('T'));
+                pkt.push(u8(0x04)); pkt.push(u8(0x02));
+                pkt.push(u8(0x00)); pkt.push(u8(0x05));
+                pkt.push(u8(0x00)); pkt.push(u8(0x02));
+                pkt.push(u8('n')); pkt.push(u8('m'));
+                if let Ok(_) = s.write_all(&pkt, timeout_ms) {
+                    if let Ok(raw) = s.read_timeout(8, timeout_ms) {
+                        if len(raw) >= 4 && raw[0] == u8(0x20) && raw[1] == u8(0x02) {
+                            return String.from("MQTT 3.1.1 (CONNACK)");
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.new();
+}
+
 func probe_redis_version(host: str, port: u16, timeout_ms: i32) -> String {
     ping = probe_text_cmd(host, port, "PING\r\n", timeout_ms);
     if !ping.contains("PONG") { return ping; }
@@ -683,6 +710,12 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
         }
     } else if banner == "" && p == 11211 {
         banner = probe_text_cmd(host, port, "version\r\n", min(timeout_ms, i32(250)));
+    } else if banner == "" && p == 1883 {
+        mq = probe_mqtt(host, port, min(timeout_ms, i32(250)));
+        if mq != "" {
+            banner = mq;
+            detected_service = String.from("mqtt");
+        }
     } else if banner == "" && (p == 5432 || p == 5433) {
         pg = probe_postgres_ssl(host, port, min(timeout_ms, i32(250)));
         if pg != "" {
@@ -722,6 +755,12 @@ pub func inspect_open_port(host: str, port: u16, timeout_ms: i32, grab_banner: b
         if pg != "" {
             banner = pg;
             detected_service = String.from("postgres");
+        } else {
+            mq = probe_mqtt(host, port, min(timeout_ms, i32(200)));
+            if mq != "" {
+                banner = mq;
+                detected_service = String.from("mqtt");
+            }
         }
     }
 

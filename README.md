@@ -70,12 +70,14 @@ Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `ht
 ![Nilimap RFC 1035 DNS Dissector & Live Lab](assets/nilimap-protocol-lab.png)
 
 `./build/nilimap lab tcp` shows each side reading through EOF and the server
-replying after the client closes only its write side. `lab http` reads the
-chunked response in at most five bytes at a time to show that TCP read
-boundaries need not match HTTP chunk boundaries. `lab ws` shows the actual
-WebSocket upgrade using the RFC example nonce, followed by text, Ping/Pong
-and a clean close. The lessons bind to ephemeral loopback ports.
-Run `make test-lab` to verify them without running an inventory scan.
+replying after the client closes only its write side. `lab udp` shows how a
+short read discards the rest of one datagram, and how a zero-byte datagram
+differs from TCP EOF. `lab http` reads the chunked response in at most five
+bytes at a time to show that TCP reads need not align with HTTP chunks.
+`lab ws` shows the actual WebSocket upgrade using the RFC example nonce,
+followed by text, Ping/Pong and a clean close. The lessons bind to
+ephemeral loopback ports.
+Run `sh tests/test_lab.sh` to verify the lessons without running an inventory scan.
 
 ## Quickstart & CLI Reference
 
@@ -128,7 +130,7 @@ Run `make test-lab` to verify them without running an inventory scan.
 | `ping` | TCP handshake latency probe with packet loss %, min/avg/p50/p95/max, jitter, and Unicode sparkline (`▁▂▃▄▅▆▇█`) |
 | `cidr` | IPv4 CIDR / subnet calculator (network, broadcast, netmask, wildcard, usable range, RFC scope classification) |
 | `watch` | Periodic drift monitoring across a target & port spec |
-| `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`) |
+| `dns-wire` | Hand-written RFC 1035 binary DNS packet encoder/decoder (`A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`, `SOA`, `SRV`, `CAA`) with automatic `TC=1` TCP fallback |
 | `audit` | HTTP/HTTPS security posture auditor (redirect chain, HSTS/CSP/XFO/XCTO, cookie flags, `security.txt`/`robots.txt`, grade `A+`..`F`) |
 | `http` | `httpstat`-style HTTP timing breakdown + `<title>` + security headers |
 | `tls` | Deep OpenSSL TLS/X.509 inspection (`protocol`, `cipher`, `KeyBits`, `NotBfr`, `Expires`, `SAN`, `SHA256`, `self-signed`, CA/SNI verify) |
@@ -149,7 +151,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the multi-shard `epoll` s
 ## Build, Test & Benchmark
 
 ```sh
-make build   # compiles build/nilimap with -O3
-make test    # full functional test suite (scan, TLS, httpstat, DNS wire, watch, diff, lab)
-make bench   # head-to-head 5,000-port benchmark vs nmap & rustscan
+make build    # compiles build/nilimap with -O3
+make test     # full functional test suite (epoll, TLS, audit, SMTP, MQTT, DNS TCP fallback, ping, cidr, lab)
+make bench    # head-to-head 5,000-port benchmark vs nmap & rustscan
+make install  # installs nilimap + bash/zsh completions into $(PREFIX) (/usr/local)
 ```

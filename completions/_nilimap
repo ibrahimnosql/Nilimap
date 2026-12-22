@@ -1,0 +1,63 @@
+#compdef nilimap
+
+local -a commands
+commands=(
+  'scan:High-speed multi-shard epoll port scanner'
+  'inspect:Alias for scan'
+  'rustscan:Alias for scan (RustScan CLI parity)'
+  'ping:TCP handshake latency ping with sparkline'
+  'cidr:IPv4 CIDR subnet calculator'
+  'audit:HTTP/HTTPS security posture auditor'
+  'watch:Continuous drift monitor'
+  'dns-wire:RFC 1035 binary DNS dissector (UDP + TCP fallback)'
+  'dns:Hostname resolver'
+  'http:httpstat-style HTTP timing & header inspector'
+  'tls:OpenSSL TLS/X.509 certificate inspector'
+  'udp:Authorized UDP probe helper'
+  'diff:Compare two JSON scan snapshots'
+  'lab:Live loopback protocol demos'
+  'learn:Offline ASCII protocol guides'
+  'help:Show CLI help'
+)
+
+if (( CURRENT == 2 )); then
+  _describe -t commands 'nilimap command' commands
+else
+  case "${words[2]}" in
+    scan|inspect|rustscan)
+      _arguments \
+        '(-a --addresses)'{-a,--addresses}'[Target host/CIDR/list]:spec' \
+        '(-p --ports)'{-p,--ports}'[Port specification]:ports' \
+        '(-r --range)'{-r,--range}'[Port range]:range' \
+        '--top[Top common ports]:n' \
+        '--preset[Port preset]:preset:(web db infra common all)' \
+        '--profile[Scan profile]:profile:(fast balanced thorough)' \
+        '(-b --batch-size)'{-b,--batch-size}'[Sliding window size]:n' \
+        '(-t --timeout)'{-t,--timeout}'[Probe timeout ms]:ms' \
+        '--rate[Token-bucket packet rate limit]:pps' \
+        '--shards[Epoll shard count]:n' \
+        '--adaptive[Enable SRTT adaptive timeout]' \
+        '--scan-order[Port scan order]:order:(serial random)' \
+        '--banner[Grab service banners]' \
+        '--http-probe[Run HTTP inspection]' \
+        '--tls-probe[Run TLS/X.509 inspection]' \
+        '--open-only[Print only open ports]' \
+        '(-g --greppable)'{-g,--greppable}'[RustScan greppable output]' \
+        '--format[Output format]:fmt:(table json csv md grep rustscan html xml)' \
+        '(-c --config)'{-c,--config}'[Config file]:file:_files' \
+        '--out[Output file]:file:_files'
+      ;;
+    dns-wire)
+      _arguments \
+        '--port[DNS server port]:port' \
+        '--type[Record type]:type:(A AAAA TXT MX NS CNAME PTR SOA SRV CAA)' \
+        '--timeout[Timeout ms]:ms'
+      ;;
+    lab)
+      _values 'lab topic' tcp udp http ws all
+      ;;
+    learn)
+      _values 'guide topic' tcp udp dns http tls ws cidr poll all
+      ;;
+  esac
+fi

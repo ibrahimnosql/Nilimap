@@ -15,6 +15,7 @@ pub struct DnsWireResult {
     rtt_ms: int,
     query_bytes: int,
     reply_bytes: int,
+    used_tcp: bool,
     answers: Vec[DnsAnswer],
     error: String,
 }
@@ -133,9 +134,142 @@ func build_query(domain: str, qtype: u16) -> Vec[u8] {
 
 func dns_err(msg: str) -> DnsWireResult {
     return DnsWireResult {
-        ok: false, rcode: -1, rtt_ms: 0, query_bytes: 0, reply_bytes: 0,
+        ok: false, rcode: -1, rtt_ms: 0, query_bytes: 0, reply_bytes: 0, used_tcp: false,
         answers: Vec.new(), error: String.from(msg),
     };
+}
+
+func parse_dns_response(data: &Vec[u8], query_len: int, rtt: int, used_tcp: bool) -> DnsWireResult {
+    if len(data) < 12 { return dns_err("DNS response shorter than 12-byte header"); }
+    rcode = int(data[3]) & 0x0f;
+    qdcount = int(read_u16_be(data, 4));
+    ancount = int(read_u16_be(data, 6));
+    mut pos = 12;
+    for _ in 0..qdcount {
+        dn = decode_name(data, pos);
+        pos = dn.next + 4;
+        if pos > len(data) { break; }
+    }
+    mut answers: Vec[DnsAnswer] = Vec.new();
+    for _ in 0..ancount {
+        if pos >= len(data) { break; }
+        an = decode_name(data, pos);
+        pos = an.next;
+        if pos + 10 > len(data) { break; }
+        rt = read_u16_be(data, pos);
+        ttl = read_u32_be(data, pos + 4);
+        rdlen = int(read_u16_be(data, pos + 8));
+        pos += 10;
+        if pos + rdlen > len(data) { break; }
+        mut rdata = String.new();
+        rtc = int(rt);
+        if rtc == 1 && rdlen == 4 {
+            rdata = f"{int(data[pos])}.{int(data[pos + 1])}.{int(data[pos + 2])}.{int(data[pos + 3])}";
+        } else if rtc == 28 && rdlen == 16 {
+            mut g = 0;
+            while g < 16 {
+                if g > 0 { rdata.push(":"); }
+                rdata.push(hex_pair(data[pos + g]));
+                rdata.push(hex_pair(data[pos + g + 1]));
+                g += 2;
+            }
+        } else if rtc == 2 || rtc == 5 || rtc == 12 {
+            dn2 = decode_name(data, pos);
+            rdata = dn2.name;
+        } else if rtc == 6 {
+            mname = decode_name(data, pos);
+            rname = decode_name(data, mname.next);
+            if rname.next + 20 <= pos + rdlen {
+                serial = read_u32_be(data, rname.next);
+                rdata = f"{mname.name} {rname.name} {serial}";
+            } else {
+                rdata = f"{mname.name} {rname.name}";
+            }
+        } else if rtc == 15 && rdlen >= 3 {
+            pref = int(read_u16_be(data, pos));
+            mx2 = decode_name(data, pos + 2);
+            rdata = f"{pref} {mx2.name}";
+        } else if rtc == 33 && rdlen >= 7 {
+            prio = int(read_u16_be(data, pos));
+            weight = int(read_u16_be(data, pos + 2));
+            srv_port = int(read_u16_be(data, pos + 4));
+            target_dn = decode_name(data, pos + 6);
+            rdata = f"{prio} {weight} {srv_port} {target_dn.name}";
+        } else if rtc == 257 && rdlen >= 3 {
+            flags = int(data[pos]);
+            tag_len = int(data[pos + 1]);
+            mut tag = String.new();
+            mut val = String.new();
+            for k in 0..min(tag_len, rdlen - 2) {
+                tag.push_char(char(data[pos + 2 + k]));
+            }
+            val_start = pos + 2 + tag_len;
+            while val_start + len(val) < pos + rdlen {
+                val.push_char(char(data[val_start + len(val)]));
+            }
+            rdata = f"{flags} {tag} \"{val}\"";
+        } else if rtc == 16 && rdlen >= 1 {
+            tlen = int(data[pos]);
+            for k in 0..min(tlen, rdlen - 1) {
+                rdata.push_char(char(data[pos + 1 + k]));
+            }
+        } else {
+            rdata = f"<{rdlen} bytes>";
+        }
+        answers.push(DnsAnswer { name: an.name, rtype: rtype_name(rt), ttl: ttl, rdata: rdata });
+        pos += rdlen;
+    }
+    return DnsWireResult {
+        ok: true, rcode: rcode, rtt_ms: rtt,
+        query_bytes: query_len, reply_bytes: len(data),
+        used_tcp: used_tcp, answers: answers, error: String.new(),
+    };
+}
+
+// RFC 1035 Section 4.2.2 DNS over TCP (2-byte big-endian length prefix).
+pub func query_tcp(server: str, port: u16, domain: str, qtype_str: str, timeout_ms: i32) -> DnsWireResult {
+    qtype = qtype_code(qtype_str);
+    query = build_query(domain, qtype);
+    start = os.now_ms();
+    match net.tcp_connect_timeout(server, port, timeout_ms) {
+        Ok(stream) => {
+            using s = stream {
+                mut frame: Vec[u8] = Vec.new();
+                frame.push(u8((len(query) >> 8) & 0xff));
+                frame.push(u8(len(query) & 0xff));
+                for b in query { frame.push(b); }
+                if let Err(e) = s.write_all(&frame, timeout_ms) {
+                    return dns_err(&e);
+                }
+                mut buf: Vec[u8] = Vec.new();
+                while len(buf) < 2 {
+                    match s.read_timeout(64, timeout_ms) {
+                        Ok(chunk) => {
+                            if len(chunk) == 0 { return dns_err("TCP DNS EOF reading length"); }
+                            for b in chunk { buf.push(b); }
+                        }
+                        Err(e) => { return dns_err(&e); }
+                    }
+                }
+                msg_len = int(read_u16_be(&buf, 0));
+                if msg_len < 12 || msg_len > 65535 { return dns_err("invalid TCP DNS message length"); }
+                while len(buf) < msg_len + 2 {
+                    match s.read_timeout(min(4096, msg_len + 2 - len(buf)), timeout_ms) {
+                        Ok(chunk) => {
+                            if len(chunk) == 0 { return dns_err("TCP DNS truncated body"); }
+                            for b in chunk { buf.push(b); }
+                        }
+                        Err(e) => { return dns_err(&e); }
+                    }
+                }
+                mut payload: Vec[u8] = Vec.new();
+                for i in 2..(msg_len + 2) { payload.push(buf[i]); }
+                rtt = max(0, os.now_ms() - start);
+                return parse_dns_response(&payload, len(query), rtt, true);
+            }
+        }
+        Err(e) => { return dns_err(&e); }
+    }
 }
 
 pub func query_udp(server: str, port: u16, domain: str, qtype_str: str, timeout_ms: i32) -> DnsWireResult {
@@ -157,90 +291,11 @@ pub func query_udp(server: str, port: u16, domain: str, qtype_str: str, timeout_
                             Ok(pkt) => {
                                 rtt = max(0, os.now_ms() - start);
                                 data = pkt.data;
-                                if len(data) < 12 { return dns_err("DNS response shorter than 12-byte header"); }
-                                rcode = int(data[3]) & 0x0f;
-                                qdcount = int(read_u16_be(&data, 4));
-                                ancount = int(read_u16_be(&data, 6));
-                                mut pos = 12;
-                                for _ in 0..qdcount {
-                                    dn = decode_name(&data, pos);
-                                    pos = dn.next + 4; // skip QTYPE + QCLASS
-                                    if pos > len(data) { break; }
+                                if len(data) >= 12 && (int(data[2]) & 0x02) != 0 {
+                                    // TC (Truncated) bit set — retry automatically over TCP (RFC 1035).
+                                    return query_tcp(server, port, domain, qtype_str, timeout_ms);
                                 }
-                                mut answers: Vec[DnsAnswer] = Vec.new();
-                                for _ in 0..ancount {
-                                    if pos >= len(data) { break; }
-                                    an = decode_name(&data, pos);
-                                    pos = an.next;
-                                    if pos + 10 > len(data) { break; }
-                                    rt = read_u16_be(&data, pos);
-                                    ttl = read_u32_be(&data, pos + 4);
-                                    rdlen = int(read_u16_be(&data, pos + 8));
-                                    pos += 10;
-                                    if pos + rdlen > len(data) { break; }
-                                    mut rdata = String.new();
-                                    rtc = int(rt);
-                                    if rtc == 1 && rdlen == 4 {
-                                        rdata = f"{int(data[pos])}.{int(data[pos + 1])}.{int(data[pos + 2])}.{int(data[pos + 3])}";
-                                    } else if rtc == 28 && rdlen == 16 {
-                                        mut g = 0;
-                                        while g < 16 {
-                                            if g > 0 { rdata.push(":"); }
-                                            rdata.push(hex_pair(data[pos + g]));
-                                            rdata.push(hex_pair(data[pos + g + 1]));
-                                            g += 2;
-                                        }
-                                    } else if rtc == 2 || rtc == 5 || rtc == 12 {
-                                        dn2 = decode_name(&data, pos);
-                                        rdata = dn2.name;
-                                    } else if rtc == 6 {
-                                        mname = decode_name(&data, pos);
-                                        rname = decode_name(&data, mname.next);
-                                        if rname.next + 20 <= pos + rdlen {
-                                            serial = read_u32_be(&data, rname.next);
-                                            rdata = f"{mname.name} {rname.name} {serial}";
-                                        } else {
-                                            rdata = f"{mname.name} {rname.name}";
-                                        }
-                                    } else if rtc == 15 && rdlen >= 3 {
-                                        pref = int(read_u16_be(&data, pos));
-                                        mx2 = decode_name(&data, pos + 2);
-                                        rdata = f"{pref} {mx2.name}";
-                                    } else if rtc == 33 && rdlen >= 7 {
-                                        prio = int(read_u16_be(&data, pos));
-                                        weight = int(read_u16_be(&data, pos + 2));
-                                        srv_port = int(read_u16_be(&data, pos + 4));
-                                        target_dn = decode_name(&data, pos + 6);
-                                        rdata = f"{prio} {weight} {srv_port} {target_dn.name}";
-                                    } else if rtc == 257 && rdlen >= 3 {
-                                        flags = int(data[pos]);
-                                        tag_len = int(data[pos + 1]);
-                                        mut tag = String.new();
-                                        mut val = String.new();
-                                        for k in 0..min(tag_len, rdlen - 2) {
-                                            tag.push_char(char(data[pos + 2 + k]));
-                                        }
-                                        val_start = pos + 2 + tag_len;
-                                        while val_start + len(val) < pos + rdlen {
-                                            val.push_char(char(data[val_start + len(val)]));
-                                        }
-                                        rdata = f"{flags} {tag} \"{val}\"";
-                                    } else if rtc == 16 && rdlen >= 1 {
-                                        tlen = int(data[pos]);
-                                        for k in 0..min(tlen, rdlen - 1) {
-                                            rdata.push_char(char(data[pos + 1 + k]));
-                                        }
-                                    } else {
-                                        rdata = f"<{rdlen} bytes>";
-                                    }
-                                    answers.push(DnsAnswer { name: an.name, rtype: rtype_name(rt), ttl: ttl, rdata: rdata });
-                                    pos += rdlen;
-                                }
-                                return DnsWireResult {
-                                    ok: true, rcode: rcode, rtt_ms: rtt,
-                                    query_bytes: len(query), reply_bytes: len(data),
-                                    answers: answers, error: String.new(),
-                                };
+                                return parse_dns_response(&data, len(query), rtt, false);
                             }
                             Err(e) => { return dns_err(&e); }
                         }

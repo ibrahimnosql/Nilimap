@@ -127,7 +127,8 @@ func run_dns_wire() -> int {
     }
     res = dns_wire.query_udp(&server, port, &domain, &qtype, timeout_ms);
     if !res.ok { os.eprint(f"dns-wire failed: {res.error}"); return 1; }
-    print(f"DNS wire {domain} ({qtype}) via {server}:{port} | rcode={res.rcode} rtt={res.rtt_ms}ms query={res.query_bytes}B reply={res.reply_bytes}B");
+    tr = if res.used_tcp { "tcp" } else { "udp" };
+    print(f"DNS wire {domain} ({qtype}) via {server}:{port} | transport={tr} rcode={res.rcode} rtt={res.rtt_ms}ms query={res.query_bytes}B reply={res.reply_bytes}B");
     for a in res.answers {
         print(f"  {a.name}  {a.ttl}  IN  {a.rtype}  {a.rdata}");
     }
