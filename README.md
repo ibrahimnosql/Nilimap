@@ -1,32 +1,22 @@
 # Nilimap
 
-**Nilimap** is a fast, native [Nili](https://github.com/ibrahimnosql/nili) alternative to RustScan/Nmap focused on **authorized own-network inventory, batched TCP/UDP/TLS/HTTP inspection, snapshot drift detection, and hands-on network protocol education**.
+**Nilimap** is a high-speed, two-phase, native [Nili](https://github.com/ibrahimnosql/nili) network scanner, deep protocol inspector, and hands-on networking lab — built as a RustScan/Nmap alternative for **authorized own-network inventory and protocol education**.
 
-Zero external `curl`, zero C glue — runs directly on Nili's native `std.net`, `std.tls`, `std.http`, `std.json`, and `std.thread` standard library.
+Zero external `curl`, zero C glue. Runs directly on nonblocking Linux `poll()` multiplexing + Nili's native `std.net`, `std.tls`, `std.http`, `std.json`, and `std.thread` modules.
 
 > **Authorized Use Notice**: Nilimap is intended strictly for your own hosts, loopback interfaces, and explicitly authorized lab networks.
 
-## Features
-
-- **RustScan-style batched concurrent TCP engine** (`--batch-size`, `--timeout`, `--retries`, `--open-only`)
-- **Target expansion**: single hosts, comma lists, IPv4 CIDR (`/16`–`/32`), IPv4 ranges (`127.0.0.1-4`), and `--targets-file`
-- **Port presets**: `web`, `db`, `infra`, `common` (50+ services), `all` (`1-65535`), plus custom ranges (`22,80,8000-8010`)
-- **Service & banner fingerprinting**: passive banner reading (`--banner`) + active HTTP `HEAD` / Redis `PING` probes (`--http-probe`)
-- **UDP, TLS, DNS & HTTP probes**: dedicated `udp`, `tls` (verified OpenSSL chain/SNI), `dns`, and `http` subcommands
-- **Multi-format reporting**: `table` (with `ports/s` throughput), `json`, `csv`, and `markdown` (`--out <file>`)
-- **Inventory baseline diff**: `nilimap diff old.json new.json` flags opened, closed, and changed services
-- **Interactive Protocol Lab**: `nilimap learn [tcp|udp|dns|http|tls|ws|cidr|all]` with ASCII handshake diagrams
-
 ## Architecture
 
-```
-src/targets.nili    # Host/CIDR/range expansion, target files & port presets
-src/protocols.nili  # Protocol guides, IANA map, banner fingerprinting, active probes
-src/scanner.nili    # Batched concurrent TCP/UDP scanner & table/JSON/CSV/MD reporters
-src/diff.nili       # JSON snapshot baseline drift detector
-src/main.nili       # CLI dispatch
-tests/test_nilimap.sh # End-to-end loopback integration suite
-```
+- **Phase 1 — Ultra-fast `poll()` Multiplexed Discovery** (`src/fast_poll.nili`): opens batches of up to 1024 `SOCK_NONBLOCK|SOCK_CLOEXEC` sockets and drives all TCP handshakes inside one monotonic `poll()` loop (`EINPROGRESS` → `POLLOUT` → `SO_ERROR`). Distinguishes `open`, `closed` (`ECONNREFUSED`), and `filtered` (timeout) with zero fd leaks.
+- **Phase 2 — Deep Protocol Inspection on Open Ports Only** (`src/probes.nili`): runs concurrently via `std.thread.map` to collect:
+  - Passive service banners (SSH, SMTP, FTP, IMAP, POP3, MySQL, VNC)
+  - Active probes (Redis `PING`, Memcached `version`, HTTP `GET` with `Server`, `X-Powered-By`, HTML `<title>`, and security headers `HSTS`/`CSP`/`XFO`/`XCTO`)
+  - Deep OpenSSL TLS/X.509 metadata (protocol version, cipher suite, X.509 Subject & Issuer, optional CA/hostname verification)
+- **Targets & Presets** (`src/targets.nili`): IPv4 CIDR (`/16`–`/32`), ranges, comma lists, `--targets-file`, IPv4/IPv6 selection, and port presets (`web`, `db`, `infra`, `common`, `all`).
+- **Reporting & Latency Stats** (`src/scanner.nili`): RTT `min`/`avg`/`p50`/`p95`/`max` + throughput (`ports/s`) across 5 formats: `table`, `json`, `csv`, `md`, and Nmap-style grepable (`grep`).
+- **Inventory Drift Diff** (`src/diff.nili`): compares two JSON snapshots (`+ OPENED`, `- CLOSED`, `~ CHANGED`).
+- **Protocol Lab** (`src/protocols.nili`): `nilimap learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]`.
 
 ## Build & Test
 

@@ -69,7 +69,18 @@ pub func print_guide(topic: str) -> bool {
         print("Nili API  : src/targets.nili expand_targets()");
         print("");
     }
-    return topic == "tcp" || topic == "udp" || topic == "dns" || topic == "http" || topic == "tls" || topic == "ws" || topic == "cidr" || topic == "all";
+    if topic == "poll" || topic == "all" {
+        print("=== Nonblocking poll() Multiplexing (Why Nilimap is Fast) ===");
+        print("Sequential: 1 socket blocks for timeout -> 1000 ports * 300ms = 300s!");
+        print("Multiplex : Open 512 SOCK_NONBLOCK|SOCK_CLOEXEC sockets -> connect() ->");
+        print("            EINPROGRESS -> single poll() waits for ALL 512 handshakes at once.");
+        print("Result    : On POLLOUT check getsockopt(SOL_SOCKET, SO_ERROR):");
+        print("            0 = open | ECONNREFUSED = closed | timeout = filtered.");
+        print("Two-phase : Phase 2 runs deep HTTP/TLS/X.509/banner probes ONLY on open ports.");
+        print("Nili API  : src/fast_poll.nili fast_batch_tcp()");
+        print("");
+    }
+    return topic == "tcp" || topic == "udp" || topic == "dns" || topic == "http" || topic == "tls" || topic == "ws" || topic == "cidr" || topic == "poll" || topic == "all";
 }
 
 pub func well_known_service(port: u16) -> String {

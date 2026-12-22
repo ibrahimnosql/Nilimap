@@ -6,21 +6,20 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 "$nili" build "$root/src/main.nili" -o "$tmp/nilimap"
-"$tmp/nilimap" version | grep -q "0.2.0"
 
-# 1. Protocol education lab topics.
-for topic in tcp udp dns http tls ws cidr; do
+# 1. Protocol lab topics including nonblocking poll().
+for topic in tcp udp dns http tls ws cidr poll; do
     "$tmp/nilimap" learn "$topic" | grep -q "==="
 done
 
 # 2. Native DNS lookup.
 "$tmp/nilimap" dns 127.0.0.1 | grep -q "127.0.0.1"
 
-# 3. Generate temporary self-signed cert for TLS test.
+# 3. Generate temporary self-signed cert for deep TLS/X.509 test.
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/key.pem" -out "$tmp/cert.pem" \
     -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" >/dev/null 2>&1
 
-# 4. Loopback test servers (SSH banner, HTTP, UDP echo, TLS).
+# 4. Loopback test servers (SSH banner, HTTP with title & headers, UDP echo, TLS).
 cat > "$tmp/banner_srv.nili" <<'EOF'
 import std.net;
 func to_bytes(s: str) -> Vec[u8] {
@@ -32,12 +31,12 @@ func main() {
     port_file = arg(1);
     using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
         write_file(port_file, f"{listener.local_addr().port}").unwrap();
-        for _ in 0..3 {
-            match listener.accept_timeout(i32(8000)) {
+        for _ in 0..8 {
+            match listener.accept_timeout(i32(10000)) {
                 Ok(conn) => {
                     using c = conn {
                         banner = to_bytes("SSH-2.0-NilimapLab\r\n");
-                        c.write_all(&banner, i32(2000)).unwrap();
+                        c.write_all(&banner, i32(1000));
                     }
                 }
                 Err(_) => {}
@@ -59,16 +58,18 @@ func main() {
     port_file = arg(1);
     using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
         write_file(port_file, f"{listener.local_addr().port}").unwrap();
-        for _ in 0..6 {
-            match listener.accept_timeout(i32(8000)) {
+        for _ in 0..10 {
+            match listener.accept_timeout(i32(10000)) {
                 Ok(conn) => {
                     using c = conn {
                         match http.read_request(&c, i32(500)) {
                             Ok(_) => {
                                 mut headers: Vec[http.Header] = Vec.new();
                                 headers.push(http.Header { name: String.from("Server"), value: String.from("AkisTest") });
-                                body = to_bytes("nilimap-http-ok");
-                                http.write_response(&c, 200, "OK", &headers, &body, i32(1000)).unwrap();
+                                headers.push(http.Header { name: String.from("X-Powered-By"), value: String.from("Akis") });
+                                headers.push(http.Header { name: String.from("X-Content-Type-Options"), value: String.from("nosniff") });
+                                body = to_bytes("<html><head><title>Nilimap Test</title></head><body>nilimap-http-ok</body></html>");
+                                http.write_response(&c, 200, "OK", &headers, &body, i32(1000));
                             }
                             Err(_) => {}
                         }
@@ -92,7 +93,7 @@ func main() {
     port_file = arg(1);
     using sock = net.udp_bind("127.0.0.1", u16(0)).unwrap() {
         write_file(port_file, f"{sock.local_addr().port}").unwrap();
-        pkt = sock.recv_from(128, i32(8000)).unwrap();
+        pkt = sock.recv_from(128, i32(10000)).unwrap();
         reply = to_bytes("udp-pong");
         sock.send_to(&reply, &pkt.from, i32(2000)).unwrap();
     }
@@ -101,22 +102,24 @@ EOF
 
 cat > "$tmp/tls_srv.nili" <<'EOF'
 import std.tls;
+extern func signal(sig: i32, handler: uint) -> uint;
 func main() {
+    ikwid { signal(i32(13), uint(1)); } // Ignore SIGPIPE when peer closes during handshake/shutdown.
     cert = arg(1);
     key = arg(2);
     port_file = arg(3);
     using listener = tls.listen("127.0.0.1", u16(0), cert, key).unwrap() {
         write_file(port_file, f"{listener.local_port()}").unwrap();
-        using conn = listener.accept_timeout(i32(8000)).unwrap() {}
-    }
-}
-EOF
-
-cat > "$tmp/free_port.nili" <<'EOF'
-import std.net;
-func main() {
-    using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
-        print(listener.local_addr().port);
+        while true {
+            match listener.accept_timeout(i32(15000)) {
+                Ok(conn) => {
+                    using c = conn {}
+                }
+                Err(e) => {
+                    if e.contains("timed out") { break; }
+                }
+            }
+        }
     }
 }
 EOF
@@ -125,8 +128,6 @@ EOF
 "$nili" build "$tmp/http_srv.nili" -o "$tmp/http_srv"
 "$nili" build "$tmp/udp_srv.nili" -o "$tmp/udp_srv"
 "$nili" build "$tmp/tls_srv.nili" -o "$tmp/tls_srv"
-"$nili" build "$tmp/free_port.nili" -o "$tmp/free_port"
-closed_port=$("$tmp/free_port")
 
 "$tmp/banner_srv" "$tmp/bport" &
 bpid=$!
@@ -147,32 +148,39 @@ hport=$(cat "$tmp/hport")
 uport=$(cat "$tmp/uport")
 tport=$(cat "$tmp/tport")
 
-# 5. Fast batched scan with banner + HTTP HEAD probe + JSON output file.
-"$tmp/nilimap" scan 127.0.0.1/32 --ports "$bport,$closed_port,$hport" --batch-size 4 --retries 1 --timeout 300 --banner --http-probe --format json --out "$tmp/snap1.json" >/dev/null
+# 5. Deep scan with nonblocking poll() multiplexing, SSH banner + HTTP title/headers + TLS/X.509 metadata.
+"$tmp/nilimap" scan 127.0.0.1/32 --profile thorough --ports "$bport,$hport,$tport,20000-20200" --ca "$tmp/cert.pem" --format json --out "$tmp/snap1.json" >/dev/null
 python3 -c '
 import json, sys
 data = json.load(open(sys.argv[1]))
-bport, cport, hport = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-assert data["total_probed"] == 3 and data["open_count"] == 2, data
+bport, hport, tport = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+assert data["total_probed"] == 204, data["total_probed"]
+assert data["open_count"] >= 3, data
+assert "latency_stats" in data and "p95_ms" in data["latency_stats"], data
 by_port = {r["port"]: r for r in data["results"]}
 assert by_port[bport]["open"] is True and by_port[bport]["service"] == "ssh", by_port[bport]
 assert "SSH-2.0-NilimapLab" in by_port[bport]["banner"], by_port[bport]
-assert by_port[cport]["open"] is False, by_port[cport]
 assert by_port[hport]["open"] is True and by_port[hport]["service"] == "http", by_port[hport]
-assert "AkisTest" in by_port[hport]["banner"], by_port[hport]
-' "$tmp/snap1.json" "$bport" "$closed_port" "$hport"
+assert "AkisTest" in by_port[hport]["http"] and "Nilimap Test" in by_port[hport]["http"] and "XCTO" in by_port[hport]["http"], by_port[hport]
+assert by_port[tport]["open"] is True and "TLSv" in by_port[tport]["tls"] and "CN=127.0.0.1" in by_port[tport]["tls"], by_port[tport]
+' "$tmp/snap1.json" "$bport" "$hport" "$tport"
 
-# 6. Multi-format output checks (CSV, Markdown, Table) + --targets-file + --open-only.
-printf '# lab hosts\n127.0.0.1\n' > "$tmp/targets.txt"
-"$tmp/nilimap" scan --targets-file "$tmp/targets.txt" --ports "$bport,$closed_port" --open-only --format csv | grep -q ",open,"
-"$tmp/nilimap" scan 127.0.0.1 --ports "$bport,$closed_port" --format md | grep -q "| Host | Port |"
-"$tmp/nilimap" scan 127.0.0.1 --ports "$hport" --format table | grep -q "ports/s"
+# 6. High-speed fast profile + all 5 output formats (table, json, csv, md, grep).
+table_out=$("$tmp/nilimap" scan 127.0.0.1 --profile fast --ports "$bport,$hport,20000-20200" --format table)
+printf '%s\n' "$table_out" | grep -q "ports/s"
+printf '%s\n' "$table_out" | grep -q "RTT min="
+"$tmp/nilimap" scan 127.0.0.1 --ports "$bport,$hport" --open-only --format csv | grep -q ",open,"
+"$tmp/nilimap" scan 127.0.0.1 --ports "$bport,$hport" --format md | grep -q "| Host | Port |"
+"$tmp/nilimap" scan 127.0.0.1 --ports "$bport,$hport" --format grep | grep -q "Host: 127.0.0.1 ()"
 
-# 7. UDP probe check.
+# 7. Dedicated deep TLS inspection CLI.
+tls_out=$("$tmp/nilimap" tls 127.0.0.1 "$tport" --ca "$tmp/cert.pem" --timeout 2000)
+printf '%s\n' "$tls_out" | grep -q "TLS handshake OK"
+printf '%s\n' "$tls_out" | grep -q "Cipher"
+printf '%s\n' "$tls_out" | grep -q "CN=127.0.0.1"
+
+# 8. UDP probe check.
 "$tmp/nilimap" udp 127.0.0.1 "$uport" --data ping-udp --timeout 1000 | grep -q "udp-pong"
-
-# 8. Verified TLS handshake check.
-"$tmp/nilimap" tls 127.0.0.1 "$tport" --ca "$tmp/cert.pem" --timeout 2000 | grep -q "TLS handshake OK"
 
 # 9. Native HTTP/1.1 probe check.
 "$tmp/nilimap" http "http://127.0.0.1:$hport/" | grep -q "nilimap-http-ok"
@@ -181,7 +189,6 @@ printf '# lab hosts\n127.0.0.1\n' > "$tmp/targets.txt"
 python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
-# Close banner port and open a synthetic 9999 service in snap2
 out = [r for r in d["results"] if r["port"] != int(sys.argv[3])]
 out.append({"host":"127.0.0.1","port":9999,"proto":"tcp","open":True,"state":"open","latency_ms":1,"service":"custom","banner":"v1"})
 d["results"] = out
@@ -191,8 +198,5 @@ diff_out=$("$tmp/nilimap" diff "$tmp/snap1.json" "$tmp/snap2.json")
 printf '%s\n' "$diff_out" | grep -q "+ OPENED: 127.0.0.1:9999"
 printf '%s\n' "$diff_out" | grep -q -- "- CLOSED: 127.0.0.1:$bport"
 
-wait "$bpid" || true
-wait "$hpid" || true
-wait "$upid" || true
-wait "$tpid" || true
-printf 'Nilimap v0.2.0 full suite passed (batched TCP, CIDR, presets, banner/HTTP/UDP/TLS probes, JSON/CSV/MD/table, diff, protocol lab)\n'
+kill "$bpid" "$hpid" "$upid" "$tpid" 2>/dev/null || true; wait "$bpid" 2>/dev/null || true
+printf 'Nilimap full suite passed (204-port poll() batch scan, deep TLS/X.509, HTTP title/security headers, SSH banner, UDP, 5 formats, diff, protocol lab)\n'

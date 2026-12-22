@@ -1,38 +1,39 @@
-// Nilimap: fast RustScan-style native Nili network inventory, protocol inspector & learning lab.
+// Nilimap: high-speed two-phase poll()-multiplexed network scanner, deep protocol inspector & learning lab.
 import std.net;
-import std.tls;
 import std.http;
 import std.os;
 import targets;
 import protocols;
+import probes;
 import scanner;
 import diff;
 
-VERSION = "0.2.0";
-
 func usage() {
-    print(f"Nilimap {VERSION} — authorized network inventory & protocol education CLI");
+    print("Nilimap — high-speed authorized network scanner & protocol learning lab");
     print("Usage:");
-    print("  nilimap scan <target> [options]       (alias: inspect)");
-    print("      --ports <spec>                    e.g. 22,80,8000-8010");
-    print("      --preset <web|db|infra|common|all>");
-    print("      --targets-file <path>             One host/CIDR/range per line");
-    print("      --timeout <ms>                    Per-probe deadline (default: 300)");
-    print("      --batch-size <n>                  Concurrent batch size (default: 64)");
-    print("      --retries <n>                     Retries on failure (default: 0)");
-    print("      --banner                          Read passive service banner");
-    print("      --http-probe                      Send HTTP HEAD / Redis PING probe");
-    print("      --open-only                       Show only open ports");
-    print("      --format <table|json|csv|md>      Output format (default: table)");
-    print("      --json                            Shortcut for --format json");
-    print("      --out <file>                      Write report to file");
+    print("  nilimap scan <target> [options]          (alias: inspect)");
+    print("      --profile <fast|balanced|thorough>   Preset speed/depth profile");
+    print("      --ports <spec>                       e.g. 22,80,8000-8010");
+    print("      --preset <web|db|infra|common|all>   Port preset (default: common)");
+    print("      --targets-file <path>                One host/CIDR/range per line");
+    print("      --timeout <ms>                       Per-batch deadline (default: 400)");
+    print("      --batch-size <n>                     Simultaneous sockets (default: 512, max: 1024)");
+    print("      --retries <n>                        Retry filtered ports (default: 0)");
+    print("      --banner                             Read passive service banner");
+    print("      --http-probe                         Deep HTTP headers/title/security probe");
+    print("      --tls-probe                          Deep OpenSSL TLS version/cipher/X.509 probe");
+    print("      --ca <file>                          Verify TLS against custom CA bundle");
+    print("      --ipv4 / --ipv6                      Restrict address family");
+    print("      --open-only                          Show only open ports");
+    print("      --format <table|json|csv|md|grep>    Output format (default: table)");
+    print("      --json                               Shortcut for --format json");
+    print("      --out <file>                         Write report to file");
     print("  nilimap udp <host> <port> [--data <text>] [--timeout <ms>]");
-    print("  nilimap tls <host> <port> [--ca <file>] [--timeout <ms>]");
+    print("  nilimap tls <host> <port> [--ca <file>] [--no-verify] [--timeout <ms>]");
     print("  nilimap dns <host>");
     print("  nilimap http <url> [--ca <file>]");
     print("  nilimap diff <baseline.json> <current.json>");
-    print("  nilimap learn [tcp|udp|dns|http|tls|ws|cidr|all]");
-    print("  nilimap version | help");
+    print("  nilimap learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]");
 }
 
 func run_dns(host: str) -> int {
@@ -113,6 +114,7 @@ func run_tls() -> int {
         }
     }
     mut ca_file = String.new();
+    mut verify = true;
     mut timeout_ms = i32(5000);
     mut i = 4;
     while i < arg_count() {
@@ -120,6 +122,9 @@ func run_tls() -> int {
         if flag == "--ca" && i + 1 < arg_count() {
             ca_file = arg(i + 1);
             i += 2;
+        } else if flag == "--no-verify" {
+            verify = false;
+            i += 1;
         } else if flag == "--timeout" && i + 1 < arg_count() {
             match parse_int(arg(i + 1)) {
                 Some(ms) => { timeout_ms = i32(ms); }
@@ -131,25 +136,18 @@ func run_tls() -> int {
             return 1;
         }
     }
-    start = os.now_ms();
-    conn = if ca_file == "" {
-        tls.connect(&host, port, timeout_ms)
-    } else {
-        tls.connect_with_ca(&host, port, &ca_file, timeout_ms)
-    };
-    match conn {
-        Ok(stream) => {
-            elapsed = max(0, os.now_ms() - start);
-            using s = stream {
-                print(f"TLS handshake OK -> {s.peer()}:{port} (verified, {elapsed}ms)");
-            }
-            return 0;
-        }
-        Err(err) => {
-            os.eprint(err);
-            return 1;
-        }
+    td = probes.inspect_tls(&host, port, &ca_file, verify, timeout_ms);
+    if !td.ok {
+        os.eprint(f"TLS failed -> {host}:{port}: {td.error}");
+        return 1;
     }
+    status = if td.verified { "verified" } else { "unverified" };
+    print(f"TLS handshake OK -> {host}:{port} ({status}, {td.rtt_ms}ms)");
+    print(f"  Protocol: {td.protocol}");
+    print(f"  Cipher  : {td.cipher}");
+    print(f"  Subject : {td.subject}");
+    print(f"  Issuer  : {td.issuer}");
+    return 0;
 }
 
 func run_udp() -> int {
@@ -201,19 +199,48 @@ func run_scan() -> int {
     mut targets_file = String.new();
     mut port_spec = String.new();
     mut preset_name = String.from("common");
-    mut timeout_ms = i32(300);
-    mut batch_size = 64;
+    mut timeout_ms = i32(400);
+    mut batch_size = 512;
     mut retries = 0;
     mut grab_banner = false;
     mut http_probe = false;
+    mut tls_probe = false;
     mut open_only = false;
+    mut ca_file = String.new();
+    mut family = i32(0);
     mut fmt = String.from("table");
     mut out_file = String.new();
 
     mut i = 2;
     while i < arg_count() {
         flag = arg(i);
-        if flag == "--ports" && i + 1 < arg_count() {
+        if flag == "--profile" && i + 1 < arg_count() {
+            prof = arg(i + 1);
+            if prof == "fast" {
+                batch_size = 512;
+                timeout_ms = i32(200);
+                retries = 0;
+                open_only = true;
+                grab_banner = true;
+            } else if prof == "balanced" {
+                batch_size = 256;
+                timeout_ms = i32(400);
+                retries = 0;
+                grab_banner = true;
+                http_probe = true;
+            } else if prof == "thorough" {
+                batch_size = 256;
+                timeout_ms = i32(800);
+                retries = 1;
+                grab_banner = true;
+                http_probe = true;
+                tls_probe = true;
+            } else {
+                os.eprint(f"error: unknown profile '{prof}' (use: fast, balanced, thorough)");
+                return 1;
+            }
+            i += 2;
+        } else if flag == "--ports" && i + 1 < arg_count() {
             port_spec = arg(i + 1);
             i += 2;
         } else if flag == "--preset" && i + 1 < arg_count() {
@@ -254,6 +281,18 @@ func run_scan() -> int {
             i += 1;
         } else if flag == "--http-probe" {
             http_probe = true;
+            i += 1;
+        } else if flag == "--tls-probe" {
+            tls_probe = true;
+            i += 1;
+        } else if flag == "--ca" && i + 1 < arg_count() {
+            ca_file = arg(i + 1);
+            i += 2;
+        } else if flag == "--ipv4" {
+            family = i32(2);
+            i += 1;
+        } else if flag == "--ipv6" {
+            family = i32(10);
             i += 1;
         } else if flag == "--open-only" {
             open_only = true;
@@ -311,7 +350,10 @@ func run_scan() -> int {
         retries: retries,
         grab_banner: grab_banner,
         http_probe: http_probe,
+        tls_probe: tls_probe,
         open_only: open_only,
+        ca_file: ca_file,
+        family: family,
     };
     summary = scanner.scan_tcp(&hosts, &ports, &cfg);
     mut output = String.new();
@@ -321,10 +363,12 @@ func run_scan() -> int {
         output = scanner.format_csv(&summary);
     } else if fmt == "md" || fmt == "markdown" {
         output = scanner.format_markdown(&summary);
+    } else if fmt == "grep" {
+        output = scanner.format_grep(&summary);
     } else if fmt == "table" {
         output = scanner.format_table(&summary);
     } else {
-        os.eprint(f"error: unknown format '{fmt}' (use: table, json, csv, md)");
+        os.eprint(f"error: unknown format '{fmt}' (use: table, json, csv, md, grep)");
         return 1;
     }
 
@@ -352,10 +396,6 @@ func main() -> int {
     cmd = arg(1);
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         usage();
-        return 0;
-    }
-    if cmd == "version" || cmd == "--version" || cmd == "-V" {
-        print(f"nilimap {VERSION}");
         return 0;
     }
     if cmd == "learn" {
