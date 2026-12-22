@@ -1,25 +1,26 @@
-// True nonblocking poll()-multiplexed TCP discovery engine (Linux hosted).
-// Opens a batch of SOCK_NONBLOCK|SOCK_CLOEXEC sockets and drives all handshakes in one poll() loop.
+// O(1) Linux epoll sliding-window nonblocking TCP discovery reactor.
+// Spreads load across interleaved (host, port) jobs with zero batch barriers and auto RLIMIT_NOFILE scaling.
 
 extern func socket(domain: i32, kind: i32, protocol: i32) -> i32;
 extern func connect(fd: i32, address: *u8, size: u32) -> i32;
 extern func getsockopt(fd: i32, level: i32, name: i32, value: *i32, size: *u32) -> i32;
 extern func close(fd: i32) -> i32;
-extern func poll(fds: *PollFd, count: uint, timeout_ms: i32) -> i32;
+extern func epoll_create1(flags: i32) -> i32;
+extern func epoll_ctl(epfd: i32, op: i32, fd: i32, event: *EpollEvent) -> i32;
+extern func epoll_wait(epfd: i32, events: *EpollEvent, maxevents: i32, timeout_ms: i32) -> i32;
 extern func clock_gettime(clock: i32, out: *MonoTime) -> i32;
 extern func __errno_location() -> *i32;
 extern func getrlimit(resource: i32, rlim: *RLimit) -> i32;
 extern func setrlimit(resource: i32, rlim: *RLimit) -> i32;
 
+struct EpollEvent packed {
+    events: u32,
+    data: u64,
+}
+
 struct RLimit {
     cur: u64,
     max: u64,
-}
-
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
 }
 
 struct MonoTime {
@@ -29,13 +30,32 @@ struct MonoTime {
 
 SOCK_STREAM = i32(1);
 SOCK_NONBLOCK_CLOEXEC = i32(0x80800);
-POLLOUT = i16(4);
+EPOLL_CLOEXEC = i32(0x80000);
+EPOLL_CTL_ADD = i32(1);
+EPOLLOUT = u32(4);
+EPOLLERR = u32(8);
+EPOLLHUP = u32(16);
 EINTR = i32(4);
 EINPROGRESS = i32(115);
 ECONNREFUSED = i32(111);
 SOL_SOCKET = i32(1);
 SO_ERROR = i32(4);
 RLIMIT_NOFILE = i32(7);
+
+pub struct ScanJob {
+    host_idx: int,
+    port: u16,
+}
+
+pub struct FastScanResult {
+    open_jobs: Vec[ScanJob],
+    open_rtts: Vec[int],
+    closed_count: int,
+    filtered_count: int,
+    filtered_jobs: Vec[ScanJob],
+    all_states: Vec[i32],
+    all_rtts: Vec[int],
+}
 
 pub func get_fd_limit() -> int {
     ikwid {
@@ -68,13 +88,6 @@ pub func raise_fd_limit(wanted: int) -> int {
     }
 }
 
-// state: 0 = open, 1 = closed, 2 = filtered
-pub struct ProbeOutcome {
-    port: u16,
-    state: i32,
-    rtt_ms: int,
-}
-
 ikwid func mono_ms() -> int {
     mut ts = MonoTime { sec: 0, nsec: 0 };
     if clock_gettime(i32(1), ptr_to(ts)) != 0 {
@@ -87,12 +100,19 @@ ikwid func last_errno() -> i32 {
     return __errno_location().read();
 }
 
-// Parse a numeric IPv4 or IPv6 literal into raw sockaddr_in (16B) or sockaddr_in6 (28B) template.
 pub struct SockTemplate {
     valid: bool,
     family: i32,
     size: u32,
     bytes: Vec[u8],
+}
+
+impl SockTemplate {
+    func clone(&self) -> SockTemplate {
+        mut copy: Vec[u8] = Vec.new();
+        for b in self.bytes { copy.push(b); }
+        return SockTemplate { valid: self.valid, family: self.family, size: self.size, bytes: copy };
+    }
 }
 
 extern func nili_net_resolve(host: *u8, port: u16, family: i32, kind: i32, passive: i32, out: *uint) -> i32;
@@ -123,9 +143,7 @@ func fast_ipv4_template(host: str) -> SockTemplate {
     }
     mut raw: Vec[u8] = Vec.new();
     for _ in 0..16 { raw.push(u8(0)); }
-    // AF_INET = 2 (little-endian on Linux)
-    raw[0] = u8(2);
-    raw[1] = u8(0);
+    raw[0] = u8(2); // AF_INET
     raw[4] = octets[0];
     raw[5] = octets[1];
     raw[6] = octets[2];
@@ -163,121 +181,239 @@ pub func resolve_template(host: str, want_family: i32) -> SockTemplate {
             return SockTemplate { valid: false, family: i32(0), size: u32(0), bytes: Vec.new() };
         }
         mut raw: Vec[u8] = Vec.new();
-        for i in 0..int(addr_size) {
-            raw.push(addr_buf[i]);
-        }
+        for i in 0..int(addr_size) { raw.push(addr_buf[i]); }
         return SockTemplate { valid: true, family: fam, size: addr_size, bytes: raw };
     }
 }
 
-pub func fast_batch_tcp(tmpl: &SockTemplate, ports: &Vec[u16], start_idx: int, count: int, timeout_ms: i32) -> Vec[ProbeOutcome] {
-    mut results: Vec[ProbeOutcome] = Vec.new();
-    mut active_fds: Vec[PollFd] = Vec.new();
-    mut active_slots: Vec[int] = Vec.new();
-    mut active_starts: Vec[int] = Vec.new();
+pub func epoll_sliding_scan(templates: &Vec[SockTemplate], jobs: &Vec[ScanJob], window_size: int, timeout_ms: i32, record_all: bool, track_filtered: bool) -> FastScanResult {
+    total = len(jobs);
+    mut open_jobs: Vec[ScanJob] = Vec.new();
+    mut open_rtts: Vec[int] = Vec.new();
+    mut filtered_jobs: Vec[ScanJob] = Vec.new();
+    mut all_states: Vec[i32] = Vec.new();
+    mut all_rtts: Vec[int] = Vec.new();
+    mut closed_count = 0;
+    mut filtered_count = 0;
 
-    for i in 0..count {
-        port = ports[start_idx + i];
-        results.push(ProbeOutcome { port: port, state: i32(2), rtt_ms: 0 });
+    if total == 0 {
+        return FastScanResult {
+            open_jobs: open_jobs, open_rtts: open_rtts,
+            closed_count: 0, filtered_count: 0, filtered_jobs: filtered_jobs,
+            all_states: all_states, all_rtts: all_rtts,
+        };
     }
 
-    if !tmpl.valid || count <= 0 {
-        return results;
+    if record_all {
+        for _ in 0..total {
+            all_states.push(i32(2));
+            all_rtts.push(0);
+        }
     }
 
-    mut addr_buf: Vec[u8] = Vec.new();
-    for b in tmpl.bytes {
-        addr_buf.push(b);
+    fd_cap = max(32, get_fd_limit() - 64);
+    cap_slots = max(1, min(window_size, min(fd_cap, total)));
+    timeout_i = int(max(i32(1), timeout_ms));
+
+    mut base_addr: [u8; 128] = [0; 128];
+    mut slot_fd: Vec[i32] = Vec.new();
+    mut slot_job: Vec[int] = Vec.new();
+    mut slot_start: Vec[int] = Vec.new();
+    mut slot_deadline: Vec[int] = Vec.new();
+    mut free_slots: Vec[int] = Vec.new();
+    for s in 0..cap_slots {
+        slot_fd.push(i32(-1));
+        slot_job.push(0);
+        slot_start.push(0);
+        slot_deadline.push(0);
+        free_slots.push(cap_slots - 1 - s);
     }
 
     ikwid {
-        batch_start = mono_ms();
-        deadline = batch_start + int(max(i32(1), timeout_ms));
-
-        for i in 0..count {
-            port = ports[start_idx + i];
-            addr_buf[2] = u8((int(port) >> 8) & 0xff);
-            addr_buf[3] = u8(int(port) & 0xff);
-            fd = socket(tmpl.family, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, i32(0));
-            if fd < 0 {
-                results[i] = ProbeOutcome { port: port, state: i32(2), rtt_ms: 0 };
-                continue;
-            }
-            t0 = mono_ms();
-            rc = connect(fd, addr_buf.as_ptr(), tmpl.size);
-            if rc == 0 {
-                close(fd);
-                results[i] = ProbeOutcome { port: port, state: i32(0), rtt_ms: max(0, mono_ms() - t0) };
-            } else {
-                err = last_errno();
-                if err == EINPROGRESS {
-                    active_fds.push(PollFd { fd: fd, events: POLLOUT, revents: i16(0) });
-                    active_slots.push(i);
-                    active_starts.push(t0);
-                } else {
-                    close(fd);
-                    st = if err == ECONNREFUSED { i32(1) } else { i32(2) };
-                    results[i] = ProbeOutcome { port: port, state: st, rtt_ms: max(0, mono_ms() - t0) };
-                }
-            }
+        epfd = epoll_create1(EPOLL_CLOEXEC);
+        if epfd < 0 {
+            return FastScanResult {
+                open_jobs: open_jobs, open_rtts: open_rtts,
+                closed_count: 0, filtered_count: total, filtered_jobs: filtered_jobs,
+                all_states: all_states, all_rtts: all_rtts,
+            };
         }
+        defer close(epfd);
 
-        mut remaining_active = len(active_fds);
-        while remaining_active > 0 {
-            now = mono_ms();
-            if now >= deadline {
-                break;
-            }
-            wait_ms = i32(min(deadline - now, 2147483647));
-            ready = poll(active_fds.as_ptr(), uint(len(active_fds)), wait_ms);
-            if ready < 0 {
-                err = last_errno();
-                if err == EINTR {
-                    continue;
-                }
-                break;
-            }
-            if ready == 0 {
-                break;
-            }
-            done_now = mono_ms();
-            for k in 0..len(active_fds) {
-                pfd = active_fds[k];
-                if pfd.fd >= 0 && pfd.revents != i16(0) {
-                    mut so_err: i32 = 0;
-                    mut so_len: u32 = u32(4);
-                    grc = getsockopt(pfd.fd, SOL_SOCKET, SO_ERROR, ptr_to(so_err), ptr_to(so_len));
-                    close(pfd.fd);
-                    slot = active_slots[k];
-                    rtt = max(0, done_now - active_starts[k]);
-                    mut st = i32(2);
-                    if grc == 0 {
-                        if so_err == 0 {
-                            st = i32(0);
-                        } else if so_err == ECONNREFUSED {
-                            st = i32(1);
+        mut ev_buf: [EpollEvent; 256] = [EpollEvent { events: u32(0), data: u64(0) }; 256];
+        mut next_job = 0;
+        mut in_flight = 0;
+        mut next_reap = mono_ms() + 20;
+        mut last_host_idx = -1;
+        mut cur_family = i32(2);
+        mut cur_size = u32(16);
+        mut cur_valid = false;
+        mut addr_ptr: *u8 = ptr_from(0);
+        addr_ptr = ptr_to(base_addr[0]);
+
+        while next_job < total || in_flight > 0 {
+            // Refill sliding window up to cap_slots.
+            while next_job < total && len(free_slots) > 0 {
+                j_idx = next_job;
+                next_job += 1;
+                job = jobs[j_idx];
+                if job.host_idx != last_host_idx {
+                    last_host_idx = job.host_idx;
+                    cur_valid = templates[job.host_idx].valid;
+                    cur_family = templates[job.host_idx].family;
+                    cur_size = templates[job.host_idx].size;
+                    if cur_valid {
+                        for bi in 0..int(cur_size) {
+                            base_addr[bi] = templates[job.host_idx].bytes[bi];
                         }
                     }
-                    results[slot] = ProbeOutcome { port: results[slot].port, state: st, rtt_ms: rtt };
-                    active_fds[k] = PollFd { fd: i32(-1), events: i16(0), revents: i16(0) };
-                    remaining_active -= 1;
+                }
+                if !cur_valid {
+                    filtered_count += 1;
+                    if record_all { all_states[j_idx] = i32(3); }
+                    continue;
+                }
+                base_addr[2] = u8((int(job.port) >> 8) & 0xff);
+                base_addr[3] = u8(int(job.port) & 0xff);
+                fd = socket(cur_family, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, i32(0));
+                if fd < 0 {
+                    filtered_count += 1;
+                    if track_filtered { filtered_jobs.push(job); }
+                    continue;
+                }
+                t0 = mono_ms();
+                rc = connect(fd, addr_ptr, cur_size);
+                if rc == 0 {
+                    rtt = max(0, mono_ms() - t0);
+                    close(fd);
+                    open_jobs.push(job);
+                    open_rtts.push(rtt);
+                    if record_all {
+                        all_states[j_idx] = i32(0);
+                        all_rtts[j_idx] = rtt;
+                    }
+                } else {
+                    err = last_errno();
+                    if err == EINPROGRESS {
+                        slot = free_slots.pop().unwrap();
+                        mut ev = EpollEvent { events: EPOLLOUT | EPOLLERR | EPOLLHUP, data: u64(slot) };
+                        if epoll_ctl(epfd, EPOLL_CTL_ADD, fd, ptr_to(ev)) == 0 {
+                            slot_fd[slot] = fd;
+                            slot_job[slot] = j_idx;
+                            slot_start[slot] = t0;
+                            slot_deadline[slot] = t0 + timeout_i;
+                            in_flight += 1;
+                        } else {
+                            close(fd);
+                            free_slots.push(slot);
+                            filtered_count += 1;
+                            if track_filtered { filtered_jobs.push(job); }
+                        }
+                    } else {
+                        rtt = max(0, mono_ms() - t0);
+                        close(fd);
+                        if err == ECONNREFUSED {
+                            closed_count += 1;
+                            if record_all {
+                                all_states[j_idx] = i32(1);
+                                all_rtts[j_idx] = rtt;
+                            }
+                        } else {
+                            filtered_count += 1;
+                            if track_filtered { filtered_jobs.push(job); }
+                            if record_all {
+                                all_states[j_idx] = i32(2);
+                                all_rtts[j_idx] = rtt;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if in_flight > 0 {
+                wait_ms = if next_job < total { i32(1) } else { i32(15) };
+                nready = epoll_wait(epfd, ptr_to(ev_buf[0]), i32(256), wait_ms);
+                now = mono_ms();
+                if nready > 0 {
+                    for k in 0..int(nready) {
+                        slot = int(ev_buf[k].data);
+                        fd = slot_fd[slot];
+                        if fd < 0 { continue; }
+                        mut so_err: i32 = 0;
+                        mut so_len: u32 = u32(4);
+                        grc = getsockopt(fd, SOL_SOCKET, SO_ERROR, ptr_to(so_err), ptr_to(so_len));
+                        close(fd);
+                        slot_fd[slot] = i32(-1);
+                        free_slots.push(slot);
+                        in_flight -= 1;
+
+                        j_idx = slot_job[slot];
+                        rtt = max(0, now - slot_start[slot]);
+                        if grc == 0 && so_err == 0 {
+                            open_jobs.push(jobs[j_idx]);
+                            open_rtts.push(rtt);
+                            if record_all {
+                                all_states[j_idx] = i32(0);
+                                all_rtts[j_idx] = rtt;
+                            }
+                        } else if grc == 0 && so_err == ECONNREFUSED {
+                            closed_count += 1;
+                            if record_all {
+                                all_states[j_idx] = i32(1);
+                                all_rtts[j_idx] = rtt;
+                            }
+                        } else {
+                            filtered_count += 1;
+                            if track_filtered { filtered_jobs.push(jobs[j_idx]); }
+                            if record_all {
+                                all_states[j_idx] = i32(2);
+                                all_rtts[j_idx] = rtt;
+                            }
+                        }
+                    }
+                } else if nready < 0 && last_errno() != EINTR {
+                    break;
+                }
+
+                // Reap expired sockets periodically or when epoll_wait returned 0.
+                if nready == 0 || now >= next_reap {
+                    for s in 0..cap_slots {
+                        fd = slot_fd[s];
+                        if fd >= 0 && now >= slot_deadline[s] {
+                            close(fd);
+                            slot_fd[s] = i32(-1);
+                            free_slots.push(s);
+                            in_flight -= 1;
+                            j_idx = slot_job[s];
+                            filtered_count += 1;
+                            if track_filtered { filtered_jobs.push(jobs[j_idx]); }
+                            if record_all {
+                                all_states[j_idx] = i32(2);
+                                all_rtts[j_idx] = max(0, now - slot_start[s]);
+                            }
+                        }
+                    }
+                    next_reap = now + 20;
                 }
             }
         }
 
-        // Close any sockets still in flight after deadline (marked filtered).
-        for k in 0..len(active_fds) {
-            if active_fds[k].fd >= 0 {
-                close(active_fds[k].fd);
-                slot = active_slots[k];
-                results[slot] = ProbeOutcome {
-                    port: results[slot].port,
-                    state: i32(2),
-                    rtt_ms: max(0, mono_ms() - active_starts[k]),
-                };
+        // Guarantee cleanup on unexpected exit.
+        for s in 0..cap_slots {
+            if slot_fd[s] >= 0 {
+                close(slot_fd[s]);
+                slot_fd[s] = i32(-1);
             }
         }
     }
 
-    return results;
+    return FastScanResult {
+        open_jobs: open_jobs,
+        open_rtts: open_rtts,
+        closed_count: closed_count,
+        filtered_count: filtered_count,
+        filtered_jobs: filtered_jobs,
+        all_states: all_states,
+        all_rtts: all_rtts,
+    };
 }

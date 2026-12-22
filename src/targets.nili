@@ -215,6 +215,32 @@ pub func parse_ports(spec: str) -> Result[Vec[u16], String] {
     if spec.trim() == "" {
         return Err(String.from("empty port specification"));
     }
+    if !spec.contains(",") {
+        token = spec.trim();
+        match token.find("-") {
+            Some(dash) => {
+                start_s = token.slice(0, dash).trim();
+                end_s = token.slice(dash + 1, len(token)).trim();
+                match parse_int(&start_s) {
+                    Some(start) => {
+                        match parse_int(&end_s) {
+                            Some(end) => {
+                                if start < 1 || end > 65535 || start > end {
+                                    return Err(f"port range out of bounds: {token}");
+                                }
+                                mut fast_out: Vec[u16] = Vec.new();
+                                for p in start..(end + 1) { fast_out.push(u16(p)); }
+                                return Ok(fast_out);
+                            }
+                            None => { return Err(f"invalid range end: {token}"); }
+                        }
+                    }
+                    None => { return Err(f"invalid range start: {token}"); }
+                }
+            }
+            None => {}
+        }
+    }
     mut raw: Vec[u16] = Vec.new();
     for part in spec.split(",") {
         token = part.trim();
@@ -313,18 +339,31 @@ pub func exclude_hosts(hosts: &Vec[String], excluded: &Vec[String]) -> Vec[Strin
 
 pub func top_ports(n: int) -> Vec[u16] {
     want = max(1, min(n, 65535));
-    mut base: Vec[u16] = preset_ports("common").unwrap();
-    mut cur = 1;
-    while len(base) < want && cur <= 65535 {
-        p = u16(cur);
-        mut exists = false;
-        for existing in base {
-            if existing == p { exists = true; break; }
+    mut seen: Vec[bool] = Vec.new();
+    for _ in 0..65536 { seen.push(false); }
+    base: Vec[u16] = preset_ports("common").unwrap();
+    mut count = 0;
+    for p in base {
+        if count >= want { break; }
+        idx = int(p);
+        if !seen[idx] {
+            seen[idx] = true;
+            count += 1;
         }
-        if !exists { base.push(p); }
+    }
+    mut cur = 1;
+    while count < want && cur <= 65535 {
+        if !seen[cur] {
+            seen[cur] = true;
+            count += 1;
+        }
         cur += 1;
     }
-    return sort_unique_ports(&mut base);
+    mut out: Vec[u16] = Vec.new();
+    for p in 1..65536 {
+        if seen[p] { out.push(u16(p)); }
+    }
+    return out;
 }
 
 pub func shuffle_ports(ports: &mut Vec[u16]) {

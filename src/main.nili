@@ -194,8 +194,8 @@ func run_scan() -> int {
     mut exclude_port_spec = String.new();
     mut preset_name = String.from("common");
     mut top_n = 0;
-    mut timeout_ms = i32(400);
-    mut batch_size = 512;
+    mut timeout_ms = i32(300);
+    mut batch_size = 2048;
     mut retries = 0;
     mut ulimit_want = 0;
     mut scan_order = String.from("serial");
@@ -259,7 +259,7 @@ func run_scan() -> int {
         } else if flag == "--profile" && i + 1 < arg_count() {
             prof = arg(i + 1);
             if prof == "fast" {
-                batch_size = 2048; timeout_ms = i32(200); retries = 0; open_only = true; grab_banner = false;
+                batch_size = 4096; timeout_ms = i32(200); retries = 0; open_only = true; grab_banner = false;
             } else if prof == "balanced" {
                 batch_size = 512; timeout_ms = i32(400); retries = 0; grab_banner = true; http_probe = true;
             } else if prof == "thorough" {
@@ -341,9 +341,7 @@ func run_scan() -> int {
         else { os.eprint(f"error: unknown option '{flag}'"); return 1; }
     }
 
-    if ulimit_want > 0 {
-        fast_poll.raise_fd_limit(ulimit_want);
-    }
+    fast_poll.raise_fd_limit(max(8192, ulimit_want));
 
     mut hosts: Vec[String] = Vec.new();
     if targets_file != "" {

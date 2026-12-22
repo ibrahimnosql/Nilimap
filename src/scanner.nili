@@ -201,96 +201,99 @@ pub func probe_udp(host: str, port: u16, payload: str, timeout_ms: i32) -> PortR
 
 pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> ScanSummary {
     start = os.now_ms();
-    fd_cap = max(32, fast_poll.get_fd_limit() - 64);
-    batch = max(1, min(cfg.batch_size, fd_cap));
-    total_ports = len(ports);
     mut target_copy: Vec[String] = Vec.new();
+    mut templates: Vec[fast_poll.SockTemplate] = Vec.new();
+    for h in targets {
+        target_copy.push(h.clone());
+        templates.push(fast_poll.resolve_template(h, cfg.family));
+    }
+
+    // Interleave (port, host) so multi-host scans spread load evenly across all hosts.
+    mut jobs: Vec[fast_poll.ScanJob] = Vec.new();
+    for p in ports {
+        for hi in 0..len(targets) {
+            jobs.push(fast_poll.ScanJob { host_idx: hi, port: p });
+        }
+    }
+    total_probed = len(jobs);
+    track_filt = cfg.retries > 0;
+    record_all = !cfg.open_only;
+
+    // Phase 1: O(1) Linux epoll sliding-window TCP discovery.
+    res = fast_poll.epoll_sliding_scan(&templates, &jobs, cfg.batch_size, cfg.timeout_ms, record_all, track_filt);
+    mut open_jobs = res.open_jobs;
+    mut open_rtts = res.open_rtts;
+    mut closed_count = res.closed_count;
+    mut filtered_count = res.filtered_count;
+    all_states = res.all_states;
+    all_rtts = res.all_rtts;
+
+    if track_filt {
+        mut pending = res.filtered_jobs;
+        for _ in 0..cfg.retries {
+            if len(pending) == 0 { break; }
+            rr = fast_poll.epoll_sliding_scan(&templates, &pending, cfg.batch_size, cfg.timeout_ms, false, true);
+            for k in 0..len(rr.open_jobs) {
+                open_jobs.push(rr.open_jobs[k]);
+                open_rtts.push(rr.open_rtts[k]);
+                filtered_count = max(0, filtered_count - 1);
+            }
+            if rr.closed_count > 0 {
+                closed_count += rr.closed_count;
+                filtered_count = max(0, filtered_count - rr.closed_count);
+            }
+            pending = rr.filtered_jobs;
+        }
+    }
+
     mut results: Vec[PortResult] = Vec.new();
     mut open_tasks: Vec[OpenTask] = Vec.new();
     mut open_latencies: Vec[int] = Vec.new();
-    mut total_probed = 0;
-    mut open_count = 0;
-    mut closed_count = 0;
-    mut filtered_count = 0;
+    open_count = len(open_jobs);
 
-    // Phase 1: ultra-fast nonblocking poll()-multiplexed TCP discovery.
-    for host in targets {
-        target_copy.push(host.clone());
-        tmpl = fast_poll.resolve_template(host, cfg.family);
-        if !tmpl.valid {
-            for p in ports {
-                total_probed += 1;
-                filtered_count += 1;
-                if !cfg.open_only {
-                    results.push(PortResult {
-                        host: host.clone(), port: p, proto: String.from("tcp"),
-                        open: false, state: String.from("unresolved"), latency_ms: 0,
-                        service: protocols.well_known_service(p), banner: String.new(),
-                        tls_info: String.new(), http_info: String.new(),
-                    });
-                }
-            }
-            continue;
+    if cfg.open_only {
+        for k in 0..open_count {
+            j = open_jobs[k];
+            rtt = open_rtts[k];
+            open_latencies.push(rtt);
+            idx = len(results);
+            h = targets[j.host_idx].clone();
+            results.push(PortResult {
+                host: h.clone(), port: j.port, proto: String.from("tcp"),
+                open: true, state: String.from("open"), latency_ms: rtt,
+                service: protocols.well_known_service(j.port), banner: String.new(),
+                tls_info: String.new(), http_info: String.new(),
+            });
+            open_tasks.push(OpenTask { result_idx: idx, host: h, port: j.port });
         }
-
-        mut offset = 0;
-        while offset < total_ports {
-            count = min(batch, total_ports - offset);
-            mut outcomes = fast_poll.fast_batch_tcp(&tmpl, ports, offset, count, cfg.timeout_ms);
-            if cfg.retries > 0 {
-                mut retry_ports: Vec[u16] = Vec.new();
-                mut retry_slots: Vec[int] = Vec.new();
-                for i in 0..len(outcomes) {
-                    if outcomes[i].state == i32(2) {
-                        retry_ports.push(outcomes[i].port);
-                        retry_slots.push(i);
-                    }
-                }
-                for _ in 0..cfg.retries {
-                    if len(retry_ports) == 0 { break; }
-                    retried = fast_poll.fast_batch_tcp(&tmpl, &retry_ports, 0, len(retry_ports), cfg.timeout_ms);
-                    mut next_ports: Vec[u16] = Vec.new();
-                    mut next_slots: Vec[int] = Vec.new();
-                    for j in 0..len(retried) {
-                        slot = retry_slots[j];
-                        outcomes[slot] = retried[j];
-                        if retried[j].state == i32(2) {
-                            next_ports.push(retried[j].port);
-                            next_slots.push(slot);
-                        }
-                    }
-                    retry_ports = next_ports;
-                    retry_slots = next_slots;
-                }
+    } else {
+        // When retries recovered filtered ports as open, overlay them into all_states.
+        for k in 0..open_count {
+            open_latencies.push(open_rtts[k]);
+        }
+        for i in 0..total_probed {
+            j = jobs[i];
+            st = all_states[i];
+            rtt = all_rtts[i];
+            h = targets[j.host_idx].clone();
+            if st == i32(0) {
+                idx = len(results);
+                results.push(PortResult {
+                    host: h.clone(), port: j.port, proto: String.from("tcp"),
+                    open: true, state: String.from("open"), latency_ms: rtt,
+                    service: protocols.well_known_service(j.port), banner: String.new(),
+                    tls_info: String.new(), http_info: String.new(),
+                });
+                open_tasks.push(OpenTask { result_idx: idx, host: h, port: j.port });
+            } else {
+                st_name = if st == i32(1) { "closed" } else if st == i32(3) { "unresolved" } else { "filtered" };
+                results.push(PortResult {
+                    host: h, port: j.port, proto: String.from("tcp"),
+                    open: false, state: String.from(st_name), latency_ms: rtt,
+                    service: protocols.well_known_service(j.port), banner: String.new(),
+                    tls_info: String.new(), http_info: String.new(),
+                });
             }
-
-            for oc in outcomes {
-                total_probed += 1;
-                if oc.state == i32(0) {
-                    open_count += 1;
-                    open_latencies.push(oc.rtt_ms);
-                    idx = len(results);
-                    results.push(PortResult {
-                        host: host.clone(), port: oc.port, proto: String.from("tcp"),
-                        open: true, state: String.from("open"), latency_ms: oc.rtt_ms,
-                        service: protocols.well_known_service(oc.port), banner: String.new(),
-                        tls_info: String.new(), http_info: String.new(),
-                    });
-                    open_tasks.push(OpenTask { result_idx: idx, host: host.clone(), port: oc.port });
-                } else {
-                    st_name = if oc.state == i32(1) { "closed" } else { "filtered" };
-                    if oc.state == i32(1) { closed_count += 1; } else { filtered_count += 1; }
-                    if !cfg.open_only {
-                        results.push(PortResult {
-                            host: host.clone(), port: oc.port, proto: String.from("tcp"),
-                            open: false, state: String.from(st_name), latency_ms: oc.rtt_ms,
-                            service: protocols.well_known_service(oc.port), banner: String.new(),
-                            tls_info: String.new(), http_info: String.new(),
-                        });
-                    }
-                }
-            }
-            offset += count;
         }
     }
 
@@ -307,8 +310,7 @@ pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> 
         }
         for i in 0..len(open_tasks) {
             r_idx = open_tasks[i].result_idx;
-            info = infos[i].service.clone();
-            results[r_idx].service = info;
+            results[r_idx].service = infos[i].service.clone();
             results[r_idx].banner = infos[i].banner.clone();
             results[r_idx].tls_info = infos[i].tls_info.clone();
             results[r_idx].http_info = infos[i].http_info.clone();
