@@ -1,10 +1,20 @@
+<div align="center">
+
 # Nilimap
 
-**Nilimap** is an ultra-fast, two-phase, native [Nili](https://github.com/ibrahimnosql/nili) network scanner, deep protocol inspector, and live networking lab — built with full **RustScan feature parity** for **authorized own-network inventory and protocol education**.
+**High-speed native port scanner, deep TLS/HTTP inspector, and protocol lab written in [Nili](https://github.com/ibrahimnosql/nili).**  
+Multi-shard Linux `epoll` reactor, full RustScan CLI parity, OpenSSL X.509 & `httpstat` inspection, and RFC 1035 DNS dissector.
 
-Compiled with `-O3` over a **Multi-Shard O(1) Linux `epoll` Sliding-Window Reactor** with direct IPv4 fast path, automatic `RLIMIT_NOFILE` scaling, and optional SRTT adaptive timeouts. Zero external `curl`, zero C glue.
+![Nili](https://img.shields.io/badge/language-Nili-38bdf8?style=flat-square)
+![Reactor](https://img.shields.io/badge/reactor-Linux%20epoll-1e293b?style=flat-square&logo=linux&logoColor=white)
+![Throughput](https://img.shields.io/badge/loopback-546k%20p%2Fs-fbbf24?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-818cf8?style=flat-square)
 
-> **Authorized Use Notice**: Nilimap is intended strictly for your own hosts, loopback interfaces, and explicitly authorized lab networks. It does not include exploit, evasion, or spoofing features.
+[Benchmarks](#observed-local-benchmarks-linux-x86-64-loopback--o3) · [Comparison](#nilimap-vs-rustscan-vs-nmap) · [CLI](#quickstart--cli-reference) · [Architecture](#architecture)
+
+</div>
+
+> **Authorized Use Only**: Use Nilimap strictly against your own hosts, loopback interfaces, and explicitly authorized lab networks. It does not include exploit, evasion, or spoofing features.
 
 ![Nilimap Deep Scan, X.509 & httpstat](assets/nilimap-scan.png)
 
