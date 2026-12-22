@@ -1,0 +1,512 @@
+// Nilimap: multi-shard O(1) epoll scanner, deep TLS/HTTP/DNS inspector, drift monitor & live protocol lab.
+import std.net;
+import std.os;
+import targets;
+import protocols;
+import probes;
+import fast_poll;
+import scanner;
+import dns_wire;
+import lab;
+import diff;
+
+extern func usleep(usec: u32) -> i32;
+
+func usage() {
+    print("Nilimap — high-speed authorized network scanner & protocol engineering lab");
+    print("Usage:");
+    print("  nilimap scan [target] [options] [-- <command args...>]   (aliases: inspect, rustscan)");
+    print("      -a, --addresses <spec>               Host, CIDR, range, or comma list");
+    print("      -p, --ports <spec>                   e.g. 22,80,8000-8010");
+    print("      -r, --range <start-end>              Port range e.g. 1-1000");
+    print("      --top / --top-ports <n>              Top N common ports (default --top: 1000)");
+    print("      --preset <web|db|infra|common|all>   Port preset");
+    print("      -e, --exclude-ports <spec>           Exclude ports/ranges");
+    print("      -x, --exclude-addresses <spec>       Exclude hosts/CIDRs");
+    print("      --targets-file <path>                One host/CIDR/range per line");
+    print("      --profile <fast|balanced|thorough>   Preset speed/depth profile");
+    print("      -b, --batch-size <n>                 Sliding window size (default: 2048)");
+    print("      -t, --timeout <ms>                   Per-probe deadline in ms (default: 300)");
+    print("      --adaptive                           Adapt timeout dynamically from measured SRTT");
+    print("      --shards <n>                         Multi-shard epoll reactor count (0=auto)");
+    print("      --tries <n> / --retries <n>          Total tries or extra retries");
+    print("      -u, --ulimit <n>                     Raise soft RLIMIT_NOFILE up to hard limit");
+    print("      --scan-order <serial|random>         Ascending or randomized port order");
+    print("      --banner / --http-probe / --tls-probe");
+    print("      --ca <file>                          Verify TLS against custom CA bundle");
+    print("      --ipv4 / --ipv6                      Restrict address family");
+    print("      --open-only                          Show only open ports");
+    print("      -g, --greppable                      RustScan format: host -> [p1,p2,...]");
+    print("      --accessible / --no-banner           Minimal output without header banner");
+    print("      -c, --config <file>                  Load key=value defaults");
+    print("      --format <table|json|csv|md|grep|rustscan>");
+    print("      --json / --out <file>");
+    print("      -- <cmd/args...>                     Handoff open ports to nmap or custom command");
+    print("  nilimap watch <target> --ports <spec> [--interval <ms>] [--count <n>] [--timeout <ms>]");
+    print("  nilimap dns-wire <server> <domain> [--port <p>] [--type A|AAAA|TXT|MX|NS|CNAME] [--timeout <ms>]");
+    print("  nilimap dns <host>");
+    print("  nilimap http <url> [--ca <file>] [--timeout <ms>]");
+    print("  nilimap tls <host> <port> [--ca <file>] [--no-verify] [--timeout <ms>]");
+    print("  nilimap udp <host> <port> [--data <text>] [--timeout <ms>]");
+    print("  nilimap diff <baseline.json> <current.json>");
+    print("  nilimap lab [tcp|udp|http|ws|all]");
+    print("  nilimap learn [tcp|udp|dns|http|tls|ws|cidr|poll|all]");
+}
+
+func run_dns(host: str) -> int {
+    start = os.now_ms();
+    match net.resolve(host, net.Family.Any) {
+        Ok(addrs) => {
+            elapsed = max(0, os.now_ms() - start);
+            print(f"DNS lookup for {host} ({len(addrs)} address(es), {elapsed}ms):");
+            for a in addrs { print(f"  - {a}"); }
+            return 0;
+        }
+        Err(err) => { os.eprint(err); return 1; }
+    }
+}
+
+func run_dns_wire() -> int {
+    if arg_count() < 4 { os.eprint("error: dns-wire requires <server> <domain>"); return 1; }
+    server = arg(2);
+    domain = arg(3);
+    mut port = u16(53);
+    mut qtype = String.from("A");
+    mut timeout_ms = i32(2000);
+    mut i = 4;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--port" && i + 1 < arg_count() {
+            if let Some(p) = parse_int(arg(i + 1)) { port = u16(p); }
+            i += 2;
+        } else if flag == "--type" && i + 1 < arg_count() {
+            qtype = arg(i + 1); i += 2;
+        } else if flag == "--timeout" && i + 1 < arg_count() {
+            if let Some(ms) = parse_int(arg(i + 1)) { timeout_ms = i32(ms); }
+            i += 2;
+        } else { os.eprint(f"error: unknown dns-wire option '{flag}'"); return 1; }
+    }
+    res = dns_wire.query_udp(&server, port, &domain, &qtype, timeout_ms);
+    if !res.ok { os.eprint(f"dns-wire failed: {res.error}"); return 1; }
+    print(f"DNS wire {domain} ({qtype}) via {server}:{port} | rcode={res.rcode} rtt={res.rtt_ms}ms query={res.query_bytes}B reply={res.reply_bytes}B");
+    for a in res.answers {
+        print(f"  {a.name}  {a.ttl}  IN  {a.rtype}  {a.rdata}");
+    }
+    return 0;
+}
+
+func run_http() -> int {
+    if arg_count() < 3 { os.eprint("error: http requires <url>"); return 1; }
+    url = arg(2);
+    mut ca_file = String.new();
+    mut timeout_ms = i32(10000);
+    mut i = 3;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--ca" && i + 1 < arg_count() { ca_file = arg(i + 1); i += 2; }
+        else if flag == "--timeout" && i + 1 < arg_count() {
+            if let Some(ms) = parse_int(arg(i + 1)) { timeout_ms = i32(ms); }
+            i += 2;
+        } else { os.eprint(f"error: unknown http option '{flag}'"); return 1; }
+    }
+    st = probes.http_stat(&url, &ca_file, timeout_ms);
+    if !st.ok { os.eprint(f"http failed: {st.error}"); return 1; }
+    print(f"HTTP GET {url} -> {st.status} ({st.bytes} bytes)");
+    print(f"  Timing : DNS={st.dns_ms}ms  TCP={st.tcp_ms}ms  TLS={st.tls_ms}ms  TTFB={st.ttfb_ms}ms  Total={st.total_ms}ms");
+    if st.server != "" { print(f"  Server : {st.server}"); }
+    if st.content_type != "" { print(f"  Type   : {st.content_type}"); }
+    if st.title != "" { print(f"  Title  : {st.title}"); }
+    if st.sec_headers != "" { print(f"  SecHdr : [{st.sec_headers}]"); }
+    if st.body_preview != "" { print(st.body_preview); }
+    return 0;
+}
+
+func run_tls() -> int {
+    if arg_count() < 4 { os.eprint("error: tls requires <host> <port>"); return 1; }
+    host = arg(2);
+    mut port = u16(443);
+    match parse_int(arg(3)) {
+        Some(p) => { if p < 1 || p > 65535 { os.eprint("error: port out of range"); return 1; } port = u16(p); }
+        None => { os.eprint("error: invalid port"); return 1; }
+    }
+    mut ca_file = String.new();
+    mut verify = true;
+    mut timeout_ms = i32(5000);
+    mut i = 4;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--ca" && i + 1 < arg_count() { ca_file = arg(i + 1); i += 2; }
+        else if flag == "--no-verify" { verify = false; i += 1; }
+        else if flag == "--timeout" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(ms) => { timeout_ms = i32(ms); }
+                None => { os.eprint("error: invalid --timeout"); return 1; }
+            }
+            i += 2;
+        } else { os.eprint(f"error: unknown tls option '{flag}'"); return 1; }
+    }
+    td = probes.inspect_tls(&host, port, &ca_file, verify, timeout_ms);
+    if !td.ok { os.eprint(f"TLS failed -> {host}:{port}: {td.error}"); return 1; }
+    status = if td.verified { "verified" } else { "unverified" };
+    print(f"TLS handshake OK -> {host}:{port} ({status}, {td.rtt_ms}ms)");
+    print(f"  Protocol: {td.protocol}");
+    print(f"  Cipher  : {td.cipher}");
+    print(f"  KeyBits : {td.key_bits}");
+    print(f"  Subject : {td.subject}");
+    print(f"  Issuer  : {td.issuer}");
+    if td.not_after != "" { print(f"  Expires : {td.not_after}"); }
+    if td.weak_tls { print("  WARNING : deprecated TLS version negotiated!"); }
+    return 0;
+}
+
+func run_udp() -> int {
+    if arg_count() < 4 { os.eprint("error: udp requires <host> <port>"); return 1; }
+    host = arg(2);
+    mut port = u16(0);
+    match parse_int(arg(3)) {
+        Some(p) => { if p < 1 || p > 65535 { os.eprint("error: port out of range"); return 1; } port = u16(p); }
+        None => { os.eprint("error: invalid port"); return 1; }
+    }
+    mut payload = String.from("nilimap");
+    mut timeout_ms = i32(500);
+    mut i = 4;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--data" && i + 1 < arg_count() { payload = arg(i + 1); i += 2; }
+        else if flag == "--timeout" && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(ms) => { timeout_ms = i32(ms); }
+                None => { os.eprint("error: invalid --timeout"); return 1; }
+            }
+            i += 2;
+        } else { os.eprint(f"error: unknown udp option '{flag}'"); return 1; }
+    }
+    res = scanner.probe_udp(&host, port, &payload, timeout_ms);
+    print(f"UDP {res.host}:{res.port} -> {res.state} ({res.latency_ms}ms) service={res.service} banner={res.banner}");
+    return 0;
+}
+
+func run_watch() -> int {
+    if arg_count() < 3 { os.eprint("error: watch requires <target>"); return 1; }
+    host_spec = arg(2);
+    mut port_spec = String.from("22,80,443,8080");
+    mut interval_ms = 2000;
+    mut count = 0;
+    mut timeout_ms = i32(300);
+    mut i = 3;
+    while i < arg_count() {
+        flag = arg(i);
+        if (flag == "-p" || flag == "--ports") && i + 1 < arg_count() { port_spec = arg(i + 1); i += 2; }
+        else if flag == "--interval" && i + 1 < arg_count() { if let Some(n) = parse_int(arg(i + 1)) { interval_ms = max(10, n); } i += 2; }
+        else if flag == "--count" && i + 1 < arg_count() { if let Some(n) = parse_int(arg(i + 1)) { count = max(1, n); } i += 2; }
+        else if flag == "--timeout" && i + 1 < arg_count() { if let Some(n) = parse_int(arg(i + 1)) { timeout_ms = i32(n); } i += 2; }
+        else { os.eprint(f"error: unknown watch option '{flag}'"); return 1; }
+    }
+    hosts = targets.expand_targets(&host_spec).unwrap();
+    ports = targets.parse_ports(&port_spec).unwrap();
+    cfg = scanner.ScanConfig {
+        timeout_ms: timeout_ms, batch_size: 2048, retries: 0,
+        grab_banner: false, http_probe: false, tls_probe: false,
+        open_only: true, ca_file: String.new(), family: i32(0), adaptive: true, shards: 0,
+    };
+    fast_poll.raise_fd_limit(8192);
+    mut prev: Vec[String] = Vec.new();
+    mut round = 0;
+    while count == 0 || round < count {
+        round += 1;
+        sum = scanner.scan_tcp(&hosts, &ports, &cfg);
+        mut cur: Vec[String] = Vec.new();
+        for r in sum.results { cur.push(f"{r.host}:{r.port}"); }
+        if round == 1 {
+            print(f"[watch #{round}] baseline: {len(cur)} open port(s) in {sum.elapsed_ms}ms");
+            for k in cur { print(f"  = {k}"); }
+        } else {
+            mut changed = false;
+            for k in cur {
+                mut found = false;
+                for p in prev { if p == k { found = true; break; } }
+                if !found { print(f"[watch #{round}] + OPENED: {k}"); changed = true; }
+            }
+            for p in prev {
+                mut found = false;
+                for k in cur { if k == p { found = true; break; } }
+                if !found { print(f"[watch #{round}] - CLOSED: {p}"); changed = true; }
+            }
+            if !changed { print(f"[watch #{round}] no drift ({len(cur)} open, {sum.elapsed_ms}ms)"); }
+        }
+        prev = cur;
+        if count == 0 || round < count {
+            ikwid { usleep(u32(interval_ms * 1000)); }
+        }
+    }
+    return 0;
+}
+
+func run_handoff(summary: &scanner.ScanSummary, extra: &Vec[String]) -> int {
+    if len(extra) == 0 { return 0; }
+    mut program = String.from("nmap");
+    mut start_idx = 0;
+    if !extra[0].starts_with("-") {
+        program = extra[0].clone();
+        start_idx = 1;
+    }
+    for h in summary.targets {
+        mut ports_csv = String.new();
+        for r in summary.results {
+            if r.host == h && r.open {
+                if len(ports_csv) > 0 { ports_csv.push(","); }
+                ports_csv.push(f"{r.port}");
+            }
+        }
+        if ports_csv == "" { continue; }
+        mut argv: Vec[String] = Vec.new();
+        argv.push(String.from("-p"));
+        argv.push(ports_csv);
+        for i in start_idx..len(extra) { argv.push(extra[i].clone()); }
+        argv.push(h.clone());
+        match os.run(&program, &argv, "") {
+            Ok(done) => {
+                if len(done.out) > 0 { print(done.out); }
+                if len(done.err) > 0 { os.eprint(done.err); }
+                if done.code != 0 { return done.code; }
+            }
+            Err(err) => { os.eprint(f"error: handoff failed: {err}"); return 1; }
+        }
+    }
+    return 0;
+}
+
+func run_scan() -> int {
+    mut target_spec = String.new();
+    mut targets_file = String.new();
+    mut exclude_host_spec = String.new();
+    mut port_spec = String.new();
+    mut exclude_port_spec = String.new();
+    mut preset_name = String.from("common");
+    mut top_n = 0;
+    mut timeout_ms = i32(300);
+    mut batch_size = 2048;
+    mut retries = 0;
+    mut ulimit_want = 0;
+    mut scan_order = String.from("serial");
+    mut grab_banner = false;
+    mut http_probe = false;
+    mut tls_probe = false;
+    mut open_only = false;
+    mut accessible = false;
+    mut adaptive = false;
+    mut shards = 0;
+    mut ca_file = String.new();
+    mut config_file = String.new();
+    mut family = i32(0);
+    mut fmt = String.from("table");
+    mut out_file = String.new();
+    mut extra_args: Vec[String] = Vec.new();
+
+    mut ci = 2;
+    while ci < arg_count() {
+        f = arg(ci);
+        if f == "--" { break; }
+        if (f == "-c" || f == "--config") && ci + 1 < arg_count() { config_file = arg(ci + 1); ci += 2; }
+        else { ci += 1; }
+    }
+    if config_file != "" {
+        match read_file(&config_file) {
+            Ok(content) => {
+                for raw_line in content.split("\n") {
+                    line = raw_line.trim();
+                    if line == "" || line.starts_with("#") { continue; }
+                    match line.find("=") {
+                        Some(eq) => {
+                            k = line.slice(0, eq).trim();
+                            v = line.slice(eq + 1, len(line)).trim();
+                            if k == "batch_size" { if let Some(n) = parse_int(&v) { batch_size = n; } }
+                            else if k == "timeout" { if let Some(n) = parse_int(&v) { timeout_ms = i32(n); } }
+                            else if k == "ulimit" { if let Some(n) = parse_int(&v) { ulimit_want = n; } }
+                            else if k == "scan_order" { scan_order = v; }
+                            else if k == "format" { fmt = v; }
+                            else if k == "open_only" { open_only = v == "true" || v == "1"; }
+                            else if k == "adaptive" { adaptive = v == "true" || v == "1"; }
+                            else if k == "shards" { if let Some(n) = parse_int(&v) { shards = n; } }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(err) => { os.eprint(f"error: {err}"); return 1; }
+        }
+    }
+
+    mut i = 2;
+    while i < arg_count() {
+        flag = arg(i);
+        if flag == "--" {
+            for j in (i + 1)..arg_count() { extra_args.push(arg(j)); }
+            break;
+        } else if flag == "--profile" && i + 1 < arg_count() {
+            prof = arg(i + 1);
+            if prof == "fast" {
+                batch_size = 4096; timeout_ms = i32(200); retries = 0; open_only = true; grab_banner = false; adaptive = true;
+            } else if prof == "balanced" {
+                batch_size = 2048; timeout_ms = i32(400); retries = 0; grab_banner = true; http_probe = true; adaptive = true;
+            } else if prof == "thorough" {
+                batch_size = 1024; timeout_ms = i32(800); retries = 1; grab_banner = true; http_probe = true; tls_probe = true;
+            } else { os.eprint(f"error: unknown profile '{prof}'"); return 1; }
+            i += 2;
+        } else if (flag == "-a" || flag == "--addresses") && i + 1 < arg_count() { target_spec = arg(i + 1); i += 2; }
+        else if (flag == "-p" || flag == "--ports" || flag == "-r" || flag == "--range") && i + 1 < arg_count() { port_spec = arg(i + 1); i += 2; }
+        else if (flag == "-e" || flag == "--exclude-ports") && i + 1 < arg_count() { exclude_port_spec = arg(i + 1); i += 2; }
+        else if (flag == "-x" || flag == "--exclude-addresses") && i + 1 < arg_count() { exclude_host_spec = arg(i + 1); i += 2; }
+        else if flag == "--top" { top_n = 1000; i += 1; }
+        else if flag == "--top-ports" && i + 1 < arg_count() { if let Some(n) = parse_int(arg(i + 1)) { top_n = n; } i += 2; }
+        else if flag == "--preset" && i + 1 < arg_count() { preset_name = arg(i + 1); i += 2; }
+        else if flag == "--targets-file" && i + 1 < arg_count() { targets_file = arg(i + 1); i += 2; }
+        else if (flag == "-t" || flag == "--timeout") && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(ms) => { if ms < 1 { os.eprint("error: --timeout must be >= 1"); return 1; } timeout_ms = i32(ms); }
+                None => { os.eprint("error: invalid --timeout"); return 1; }
+            }
+            i += 2;
+        } else if (flag == "-b" || flag == "--batch-size") && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(n) => { if n < 1 { os.eprint("error: --batch-size must be >= 1"); return 1; } batch_size = n; }
+                None => { os.eprint("error: invalid --batch-size"); return 1; }
+            }
+            i += 2;
+        } else if flag == "--shards" && i + 1 < arg_count() {
+            if let Some(n) = parse_int(arg(i + 1)) { shards = max(0, n); }
+            i += 2;
+        } else if flag == "--adaptive" { adaptive = true; i += 1; }
+        else if (flag == "-u" || flag == "--ulimit") && i + 1 < arg_count() {
+            match parse_int(arg(i + 1)) {
+                Some(n) => { if n < 64 { os.eprint("error: --ulimit must be >= 64"); return 1; } ulimit_want = n; }
+                None => { os.eprint("error: invalid --ulimit"); return 1; }
+            }
+            i += 2;
+        } else if flag == "--tries" && i + 1 < arg_count() {
+            if let Some(n) = parse_int(arg(i + 1)) { retries = max(0, n - 1); }
+            i += 2;
+        } else if flag == "--retries" && i + 1 < arg_count() {
+            if let Some(n) = parse_int(arg(i + 1)) { retries = max(0, n); }
+            i += 2;
+        } else if flag == "--scan-order" && i + 1 < arg_count() {
+            scan_order = arg(i + 1);
+            if scan_order != "serial" && scan_order != "random" { os.eprint("error: --scan-order must be 'serial' or 'random'"); return 1; }
+            i += 2;
+        } else if (flag == "-c" || flag == "--config") && i + 1 < arg_count() { i += 2; }
+        else if flag == "--banner" { grab_banner = true; i += 1; }
+        else if flag == "--http-probe" { http_probe = true; i += 1; }
+        else if flag == "--tls-probe" { tls_probe = true; i += 1; }
+        else if flag == "--ca" && i + 1 < arg_count() { ca_file = arg(i + 1); i += 2; }
+        else if flag == "--ipv4" { family = i32(2); i += 1; }
+        else if flag == "--ipv6" { family = i32(10); i += 1; }
+        else if flag == "--open-only" { open_only = true; i += 1; }
+        else if flag == "-g" || flag == "--greppable" { open_only = true; fmt = String.from("rustscan"); i += 1; }
+        else if flag == "--accessible" || flag == "--no-banner" { accessible = true; i += 1; }
+        else if flag == "--json" { fmt = String.from("json"); i += 1; }
+        else if flag == "--format" && i + 1 < arg_count() { fmt = arg(i + 1); i += 2; }
+        else if flag == "--out" && i + 1 < arg_count() { out_file = arg(i + 1); i += 2; }
+        else if !flag.starts_with("-") && target_spec == "" { target_spec = flag; i += 1; }
+        else { os.eprint(f"error: unknown option '{flag}'"); return 1; }
+    }
+
+    fast_poll.raise_fd_limit(max(8192, ulimit_want));
+
+    mut hosts: Vec[String] = Vec.new();
+    if targets_file != "" {
+        match targets.load_targets_file(&targets_file) { Ok(l) => { hosts = l; } Err(e) => { os.eprint(f"error: {e}"); return 1; } }
+    } else if target_spec != "" {
+        match targets.expand_targets(&target_spec) { Ok(l) => { hosts = l; } Err(e) => { os.eprint(f"error: {e}"); return 1; } }
+    } else { os.eprint("error: scan requires <target> or --targets-file <path>"); return 1; }
+
+    if exclude_host_spec != "" {
+        match targets.expand_targets(&exclude_host_spec) {
+            Ok(ex) => { hosts = targets.exclude_hosts(&hosts, &ex); }
+            Err(e) => { os.eprint(f"error: {e}"); return 1; }
+        }
+    }
+    if len(hosts) == 0 { os.eprint("error: all target hosts were excluded"); return 1; }
+
+    mut ports: Vec[u16] = Vec.new();
+    if port_spec != "" {
+        match targets.parse_ports(&port_spec) { Ok(p) => { ports = p; } Err(e) => { os.eprint(f"error: {e}"); return 1; } }
+    } else if top_n > 0 {
+        ports = targets.top_ports(top_n);
+    } else {
+        match targets.preset_ports(&preset_name) { Ok(p) => { ports = p; } Err(e) => { os.eprint(f"error: {e}"); return 1; } }
+    }
+    if exclude_port_spec != "" {
+        match targets.parse_ports(&exclude_port_spec) {
+            Ok(ex_p) => { ports = targets.exclude_ports(&ports, &ex_p); }
+            Err(e) => { os.eprint(f"error: {e}"); return 1; }
+        }
+    }
+    if len(ports) == 0 { os.eprint("error: all ports were excluded"); return 1; }
+    if scan_order == "random" { targets.shuffle_ports(&mut ports); }
+
+    cfg = scanner.ScanConfig {
+        timeout_ms: timeout_ms, batch_size: batch_size, retries: retries,
+        grab_banner: grab_banner, http_probe: http_probe, tls_probe: tls_probe,
+        open_only: open_only, ca_file: ca_file, family: family,
+        adaptive: adaptive, shards: shards,
+    };
+    summary = scanner.scan_tcp(&hosts, &ports, &cfg);
+
+    mut output = String.new();
+    if fmt == "json" { output = scanner.format_json(&summary); }
+    else if fmt == "csv" { output = scanner.format_csv(&summary); }
+    else if fmt == "md" || fmt == "markdown" { output = scanner.format_markdown(&summary); }
+    else if fmt == "grep" { output = scanner.format_grep(&summary); }
+    else if fmt == "rustscan" { output = scanner.format_rustscan_grep(&summary); }
+    else if fmt == "table" {
+        if accessible {
+            for r in summary.results { output.push(f"{r.host}:{r.port} {r.state} {r.service} {r.banner}\n"); }
+        } else { output = scanner.format_table(&summary); }
+    } else { os.eprint(f"error: unknown format '{fmt}'"); return 1; }
+
+    if out_file != "" {
+        match write_file(&out_file, &output) {
+            Ok(_) => { if !accessible { print(f"wrote report to {out_file}"); } }
+            Err(e) => { os.eprint(f"error: {e}"); return 1; }
+        }
+    } else if len(output) > 0 { print(output); }
+
+    if len(extra_args) > 0 { return run_handoff(&summary, &extra_args); }
+    return 0;
+}
+
+func main() -> int {
+    if arg_count() < 2 { usage(); return 0; }
+    cmd = arg(1);
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { usage(); return 0; }
+    if cmd == "learn" {
+        topic = if arg_count() >= 3 { arg(2) } else { String.from("all") };
+        if !protocols.print_guide(&topic) { os.eprint(f"error: unknown protocol topic '{topic}'"); return 1; }
+        return 0;
+    }
+    if cmd == "lab" {
+        topic = if arg_count() >= 3 { arg(2) } else { String.from("all") };
+        if !lab.run_lab(&topic) { os.eprint(f"error: unknown lab topic '{topic}' (use: tcp, udp, http, ws, all)"); return 1; }
+        return 0;
+    }
+    if cmd == "dns" {
+        if arg_count() < 3 { os.eprint("error: dns requires <host>"); return 1; }
+        return run_dns(arg(2));
+    }
+    if cmd == "dns-wire" { return run_dns_wire(); }
+    if cmd == "http" { return run_http(); }
+    if cmd == "tls" { return run_tls(); }
+    if cmd == "udp" { return run_udp(); }
+    if cmd == "watch" { return run_watch(); }
+    if cmd == "diff" {
+        if arg_count() < 4 { os.eprint("error: diff requires <baseline.json> <current.json>"); return 1; }
+        match diff.diff_reports(arg(2), arg(3)) {
+            Ok(r) => { print(r); return 0; }
+            Err(e) => { os.eprint(f"error: {e}"); return 1; }
+        }
+    }
+    if cmd == "scan" || cmd == "inspect" || cmd == "rustscan" { return run_scan(); }
+    os.eprint(f"error: unknown command '{cmd}'");
+    usage();
+    return 1;
+}

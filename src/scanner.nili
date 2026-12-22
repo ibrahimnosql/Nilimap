@@ -1,0 +1,481 @@
+// Two-phase RustScan-style scanner:
+//   Phase 1: Nonblocking poll()-multiplexed TCP discovery across batches of 256-512+ sockets.
+//   Phase 2: Concurrent deep protocol/banner/HTTP/TLS/X.509 inspection ONLY on discovered open ports.
+import std.net;
+import std.os;
+import std.thread;
+import std.vec;
+import fast_poll;
+import probes;
+import protocols;
+
+pub struct ScanConfig {
+    timeout_ms: i32,
+    batch_size: int,
+    retries: int,
+    grab_banner: bool,
+    http_probe: bool,
+    tls_probe: bool,
+    open_only: bool,
+    ca_file: String,
+    family: i32, // 0=Any, 2=IPv4, 10=IPv6
+    adaptive: bool,
+    shards: int,
+}
+
+pub struct PortResult {
+    host: String,
+    port: u16,
+    proto: String,
+    open: bool,
+    state: String,
+    latency_ms: int,
+    service: String,
+    banner: String,
+    tls_info: String,
+    http_info: String,
+}
+
+impl PortResult {
+    func clone(&self) -> PortResult {
+        return PortResult {
+            host: self.host.clone(),
+            port: self.port,
+            proto: self.proto.clone(),
+            open: self.open,
+            state: self.state.clone(),
+            latency_ms: self.latency_ms,
+            service: self.service.clone(),
+            banner: self.banner.clone(),
+            tls_info: self.tls_info.clone(),
+            http_info: self.http_info.clone(),
+        };
+    }
+}
+
+pub struct LatencyStats {
+    min_ms: int,
+    avg_ms: int,
+    p50_ms: int,
+    p95_ms: int,
+    max_ms: int,
+}
+
+pub struct ScanSummary {
+    targets: Vec[String],
+    total_probed: int,
+    open_count: int,
+    closed_count: int,
+    filtered_count: int,
+    elapsed_ms: int,
+    stats: LatencyStats,
+    results: Vec[PortResult],
+}
+
+struct OpenTask {
+    result_idx: int,
+    host: String,
+    port: u16,
+}
+
+func json_escape(s: str) -> String {
+    mut out = String.new();
+    for c in s.chars() {
+        if c == '"' { out.push("\\\""); }
+        else if c == '\\' { out.push("\\\\"); }
+        else if c == '\n' { out.push("\\n"); }
+        else if c == '\r' { out.push("\\r"); }
+        else if c == '\t' { out.push("\\t"); }
+        else { out.push_char(c); }
+    }
+    return out;
+}
+
+func csv_escape(s: str) -> String {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") {
+        mut out = String.from("\"");
+        for c in s.chars() {
+            if c == '"' { out.push("\"\""); }
+            else { out.push_char(c); }
+        }
+        out.push("\"");
+        return out;
+    }
+    return String.from(s);
+}
+
+func compute_stats(latencies: &mut Vec[int]) -> LatencyStats {
+    n = len(latencies);
+    if n == 0 {
+        return LatencyStats { min_ms: 0, avg_ms: 0, p50_ms: 0, p95_ms: 0, max_ms: 0 };
+    }
+    vec.sort(latencies);
+    mut sum = 0;
+    for v in latencies {
+        sum += v;
+    }
+    p50_idx = min(n - 1, n / 2);
+    p95_idx = min(n - 1, (n * 95) / 100);
+    return LatencyStats {
+        min_ms: latencies[0],
+        avg_ms: sum / n,
+        p50_ms: latencies[p50_idx],
+        p95_ms: latencies[p95_idx],
+        max_ms: latencies[n - 1],
+    };
+}
+
+pub func probe_udp(host: str, port: u16, payload: str, timeout_ms: i32) -> PortResult {
+    start = os.now_ms();
+    match net.resolve_addrs(host, port, net.Family.Any) {
+        Ok(addrs) => {
+            if len(addrs) == 0 {
+                return PortResult {
+                    host: String.from(host), port: port, proto: String.from("udp"),
+                    open: false, state: String.from("error"), latency_ms: 0,
+                    service: protocols.well_known_service(port), banner: String.from("no address resolved"),
+                    tls_info: String.new(), http_info: String.new(),
+                };
+            }
+            target = addrs[0].clone();
+            bind_host = if target.is_ipv6() { "::" } else { "0.0.0.0" };
+            match net.udp_bind(bind_host, u16(0)) {
+                Ok(sock) => {
+                    using s = sock {
+                        mut data: Vec[u8] = Vec.new();
+                        for b in payload.bytes() { data.push(b); }
+                        match s.send_to(&data, &target, timeout_ms) {
+                            Ok(_) => {
+                                match s.recv_from(512, timeout_ms) {
+                                    Ok(pkt) => {
+                                        latency = max(0, os.now_ms() - start);
+                                        banner = protocols.sanitize_bytes(&pkt.data);
+                                        return PortResult {
+                                            host: String.from(host), port: port, proto: String.from("udp"),
+                                            open: true, state: String.from("open"), latency_ms: latency,
+                                            service: protocols.identify_banner(port, &banner), banner: banner,
+                                            tls_info: String.new(), http_info: String.new(),
+                                        };
+                                    }
+                                    Err(msg) => {
+                                        latency = max(0, os.now_ms() - start);
+                                        state = if msg.contains("timed out") { "open|filtered" } else { "closed" };
+                                        return PortResult {
+                                            host: String.from(host), port: port, proto: String.from("udp"),
+                                            open: false, state: String.from(state), latency_ms: latency,
+                                            service: protocols.well_known_service(port), banner: String.new(),
+                                            tls_info: String.new(), http_info: String.new(),
+                                        };
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                return PortResult {
+                                    host: String.from(host), port: port, proto: String.from("udp"),
+                                    open: false, state: String.from("error"), latency_ms: max(0, os.now_ms() - start),
+                                    service: protocols.well_known_service(port), banner: msg,
+                                    tls_info: String.new(), http_info: String.new(),
+                                };
+                            }
+                        }
+                    }
+                }
+                Err(msg) => {
+                    return PortResult {
+                        host: String.from(host), port: port, proto: String.from("udp"),
+                        open: false, state: String.from("error"), latency_ms: max(0, os.now_ms() - start),
+                        service: protocols.well_known_service(port), banner: msg,
+                        tls_info: String.new(), http_info: String.new(),
+                    };
+                }
+            }
+        }
+        Err(msg) => {
+            return PortResult {
+                host: String.from(host), port: port, proto: String.from("udp"),
+                open: false, state: String.from("error"), latency_ms: max(0, os.now_ms() - start),
+                service: protocols.well_known_service(port), banner: msg,
+                tls_info: String.new(), http_info: String.new(),
+            };
+        }
+    }
+}
+
+pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> ScanSummary {
+    start = os.now_ms();
+    mut target_copy: Vec[String] = Vec.new();
+    mut templates: Vec[fast_poll.SockTemplate] = Vec.new();
+    for h in targets {
+        target_copy.push(h.clone());
+        templates.push(fast_poll.resolve_template(h, cfg.family));
+    }
+
+    // Interleave (port, host) so multi-host scans spread load evenly across all hosts.
+    mut jobs: Vec[fast_poll.ScanJob] = Vec.new();
+    for p in ports {
+        for hi in 0..len(targets) {
+            jobs.push(fast_poll.ScanJob { host_idx: hi, port: p });
+        }
+    }
+    total_probed = len(jobs);
+    track_filt = cfg.retries > 0;
+    record_all = !cfg.open_only;
+
+    // Phase 1: O(1) Linux epoll sliding-window TCP discovery (multi-shard across cores for large scans).
+    mut open_jobs: Vec[fast_poll.ScanJob] = Vec.new();
+    mut open_rtts: Vec[int] = Vec.new();
+    mut closed_count = 0;
+    mut filtered_count = 0;
+    mut filtered_jobs: Vec[fast_poll.ScanJob] = Vec.new();
+    mut all_states: Vec[i32] = Vec.new();
+    mut all_rtts: Vec[int] = Vec.new();
+
+    shard_count = if total_probed >= 1024 && cfg.shards != 1 {
+        min(max(1, if cfg.shards > 0 { cfg.shards } else { thread.cores() }), 8)
+    } else {
+        1
+    };
+
+    if shard_count <= 1 {
+        res = fast_poll.epoll_sliding_scan(&templates, &jobs, cfg.batch_size, cfg.timeout_ms, record_all, track_filt, cfg.adaptive);
+        open_jobs = res.open_jobs;
+        open_rtts = res.open_rtts;
+        closed_count = res.closed_count;
+        filtered_count = res.filtered_count;
+        filtered_jobs = res.filtered_jobs;
+        all_states = res.all_states;
+        all_rtts = res.all_rtts;
+    } else {
+        mut shard_jobs: Vec[Vec[fast_poll.ScanJob]] = Vec.new();
+        for _ in 0..shard_count { shard_jobs.push(Vec.new()); }
+        for idx in 0..total_probed {
+            shard_jobs[idx % shard_count].push(jobs[idx]);
+        }
+        per_shard_win = max(64, cfg.batch_size / shard_count);
+        mut shard_res: Vec[fast_poll.FastScanResult] = Vec.new();
+        ikwid {
+            shard_res = thread.map(shard_count, func(s: int) -> fast_poll.FastScanResult {
+                return fast_poll.epoll_sliding_scan(&templates, &shard_jobs[s], per_shard_win, cfg.timeout_ms, record_all, track_filt, cfg.adaptive);
+            });
+        }
+        if record_all {
+            for _ in 0..total_probed {
+                all_states.push(i32(2));
+                all_rtts.push(0);
+            }
+        }
+        for s in 0..shard_count {
+            for k in 0..len(shard_res[s].open_jobs) {
+                open_jobs.push(shard_res[s].open_jobs[k]);
+                open_rtts.push(shard_res[s].open_rtts[k]);
+            }
+            closed_count += shard_res[s].closed_count;
+            filtered_count += shard_res[s].filtered_count;
+            if track_filt {
+                for fj in shard_res[s].filtered_jobs {
+                    filtered_jobs.push(fj);
+                }
+            }
+            if record_all {
+                mut pos = 0;
+                mut orig_idx = s;
+                while orig_idx < total_probed {
+                    all_states[orig_idx] = shard_res[s].all_states[pos];
+                    all_rtts[orig_idx] = shard_res[s].all_rtts[pos];
+                    pos += 1;
+                    orig_idx += shard_count;
+                }
+            }
+        }
+    }
+
+    if track_filt {
+        mut pending = filtered_jobs;
+        for _ in 0..cfg.retries {
+            if len(pending) == 0 { break; }
+            rr = fast_poll.epoll_sliding_scan(&templates, &pending, cfg.batch_size, cfg.timeout_ms, false, true, cfg.adaptive);
+            for k in 0..len(rr.open_jobs) {
+                open_jobs.push(rr.open_jobs[k]);
+                open_rtts.push(rr.open_rtts[k]);
+                filtered_count = max(0, filtered_count - 1);
+            }
+            if rr.closed_count > 0 {
+                closed_count += rr.closed_count;
+                filtered_count = max(0, filtered_count - rr.closed_count);
+            }
+            pending = rr.filtered_jobs;
+        }
+    }
+
+    mut results: Vec[PortResult] = Vec.new();
+    mut open_tasks: Vec[OpenTask] = Vec.new();
+    mut open_latencies: Vec[int] = Vec.new();
+    open_count = len(open_jobs);
+
+    if cfg.open_only {
+        for k in 0..open_count {
+            j = open_jobs[k];
+            rtt = open_rtts[k];
+            open_latencies.push(rtt);
+            idx = len(results);
+            h = targets[j.host_idx].clone();
+            results.push(PortResult {
+                host: h.clone(), port: j.port, proto: String.from("tcp"),
+                open: true, state: String.from("open"), latency_ms: rtt,
+                service: protocols.well_known_service(j.port), banner: String.new(),
+                tls_info: String.new(), http_info: String.new(),
+            });
+            open_tasks.push(OpenTask { result_idx: idx, host: h, port: j.port });
+        }
+    } else {
+        // When retries recovered filtered ports as open, overlay them into all_states.
+        for k in 0..open_count {
+            open_latencies.push(open_rtts[k]);
+        }
+        for i in 0..total_probed {
+            j = jobs[i];
+            st = all_states[i];
+            rtt = all_rtts[i];
+            h = targets[j.host_idx].clone();
+            if st == i32(0) {
+                idx = len(results);
+                results.push(PortResult {
+                    host: h.clone(), port: j.port, proto: String.from("tcp"),
+                    open: true, state: String.from("open"), latency_ms: rtt,
+                    service: protocols.well_known_service(j.port), banner: String.new(),
+                    tls_info: String.new(), http_info: String.new(),
+                });
+                open_tasks.push(OpenTask { result_idx: idx, host: h, port: j.port });
+            } else {
+                st_name = if st == i32(1) { "closed" } else if st == i32(3) { "unresolved" } else { "filtered" };
+                results.push(PortResult {
+                    host: h, port: j.port, proto: String.from("tcp"),
+                    open: false, state: String.from(st_name), latency_ms: rtt,
+                    service: protocols.well_known_service(j.port), banner: String.new(),
+                    tls_info: String.new(), http_info: String.new(),
+                });
+            }
+        }
+    }
+
+    // Phase 2: concurrent deep protocol/banner/HTTP/TLS/X.509 inspection on open ports only.
+    if len(open_tasks) > 0 && (cfg.grab_banner || cfg.http_probe || cfg.tls_probe) {
+        mut infos: Vec[probes.DeepInfo] = Vec.new();
+        ikwid {
+            infos = thread.map(len(open_tasks), func(i: int) -> probes.DeepInfo {
+                return probes.inspect_open_port(
+                    &open_tasks[i].host, open_tasks[i].port, cfg.timeout_ms,
+                    cfg.grab_banner, cfg.http_probe, cfg.tls_probe, &cfg.ca_file
+                );
+            });
+        }
+        for i in 0..len(open_tasks) {
+            r_idx = open_tasks[i].result_idx;
+            results[r_idx].service = infos[i].service.clone();
+            results[r_idx].banner = infos[i].banner.clone();
+            results[r_idx].tls_info = infos[i].tls_info.clone();
+            results[r_idx].http_info = infos[i].http_info.clone();
+        }
+    }
+
+    elapsed = max(1, os.now_ms() - start);
+    stats = compute_stats(&mut open_latencies);
+    return ScanSummary {
+        targets: target_copy,
+        total_probed: total_probed,
+        open_count: open_count,
+        closed_count: closed_count,
+        filtered_count: filtered_count,
+        elapsed_ms: elapsed,
+        stats: stats,
+        results: results,
+    };
+}
+
+pub func format_table(summary: &ScanSummary) -> String {
+    rate = (summary.total_probed * 1000) / max(1, summary.elapsed_ms);
+    st = summary.stats;
+    mut out = f"Nilimap scan: {len(summary.targets)} host(s), {summary.total_probed} port(s) probed in {summary.elapsed_ms}ms (~{rate} ports/s)\n";
+    out.push(f"Summary: {summary.open_count} open, {summary.closed_count} closed, {summary.filtered_count} filtered");
+    if summary.open_count > 0 {
+        out.push(f" | RTT min={st.min_ms}ms avg={st.avg_ms}ms p50={st.p50_ms}ms p95={st.p95_ms}ms max={st.max_ms}ms");
+    }
+    out.push("\nHOST\tPORT\tPROTO\tSTATE\tRTT\tSERVICE\tBANNER\n");
+    for r in summary.results {
+        out.push(f"{r.host}\t{r.port}\t{r.proto}\t{r.state}\t{r.latency_ms}ms\t{r.service}\t{r.banner}\n");
+    }
+    return out;
+}
+
+pub func format_json(summary: &ScanSummary) -> String {
+    st = summary.stats;
+    mut out = f"{{\"total_probed\":{summary.total_probed},\"open_count\":{summary.open_count},\"closed_count\":{summary.closed_count},\"filtered_count\":{summary.filtered_count},\"elapsed_ms\":{summary.elapsed_ms},";
+    out.push(f"\"latency_stats\":{{\"min_ms\":{st.min_ms},\"avg_ms\":{st.avg_ms},\"p50_ms\":{st.p50_ms},\"p95_ms\":{st.p95_ms},\"max_ms\":{st.max_ms}}},\"results\":[");
+    mut first = true;
+    for r in summary.results {
+        if !first { out.push(","); }
+        first = false;
+        open_str = if r.open { "true" } else { "false" };
+        out.push(f"{{\"host\":\"{json_escape(&r.host)}\",\"port\":{r.port},\"proto\":\"{json_escape(&r.proto)}\",\"open\":{open_str},\"state\":\"{json_escape(&r.state)}\",\"latency_ms\":{r.latency_ms},\"service\":\"{json_escape(&r.service)}\",\"banner\":\"{json_escape(&r.banner)}\",\"tls\":\"{json_escape(&r.tls_info)}\",\"http\":\"{json_escape(&r.http_info)}\"}}");
+    }
+    out.push("]}");
+    return out;
+}
+
+pub func format_csv(summary: &ScanSummary) -> String {
+    mut out = String.from("host,port,proto,state,latency_ms,service,banner,tls,http\n");
+    for r in summary.results {
+        out.push(f"{csv_escape(&r.host)},{r.port},{csv_escape(&r.proto)},{csv_escape(&r.state)},{r.latency_ms},{csv_escape(&r.service)},{csv_escape(&r.banner)},{csv_escape(&r.tls_info)},{csv_escape(&r.http_info)}\n");
+    }
+    return out;
+}
+
+pub func format_markdown(summary: &ScanSummary) -> String {
+    rate = (summary.total_probed * 1000) / max(1, summary.elapsed_ms);
+    st = summary.stats;
+    mut out = f"# Nilimap Report\n\nProbed **{summary.total_probed}** port(s) across **{len(summary.targets)}** host(s) in **{summary.elapsed_ms} ms** (~**{rate} ports/s**).\n\n";
+    out.push(f"- Open: **{summary.open_count}** | Closed: **{summary.closed_count}** | Filtered: **{summary.filtered_count}**\n");
+    if summary.open_count > 0 {
+        out.push(f"- RTT: min `{st.min_ms}ms`, avg `{st.avg_ms}ms`, p50 `{st.p50_ms}ms`, p95 `{st.p95_ms}ms`, max `{st.max_ms}ms`\n");
+    }
+    out.push("\n| Host | Port | Proto | State | RTT | Service | Banner |\n");
+    out.push("| --- | ---: | --- | --- | ---: | --- | --- |\n");
+    for r in summary.results {
+        out.push(f"| {r.host} | {r.port} | {r.proto} | {r.state} | {r.latency_ms} ms | {r.service} | {r.banner} |\n");
+    }
+    return out;
+}
+
+// Nmap -oG style grepable output for scripting and pipelines.
+pub func format_grep(summary: &ScanSummary) -> String {
+    mut out = String.new();
+    for h in summary.targets {
+        mut port_list = String.new();
+        for r in summary.results {
+            if r.host == h {
+                if len(port_list) > 0 { port_list.push(", "); }
+                port_list.push(f"{r.port}/{r.state}/{r.proto}//{r.service}///");
+            }
+        }
+        out.push(f"Host: {h} ()\tPorts: {port_list}\n");
+    }
+    return out;
+}
+
+// RustScan -g greppable output: 127.0.0.1 -> [22,80,443]
+pub func format_rustscan_grep(summary: &ScanSummary) -> String {
+    mut out = String.new();
+    for h in summary.targets {
+        mut open_list = String.new();
+        for r in summary.results {
+            if r.host == h && r.open {
+                if len(open_list) > 0 { open_list.push(","); }
+                open_list.push(f"{r.port}");
+            }
+        }
+        if len(open_list) > 0 {
+            out.push(f"{h} -> [{open_list}]\n");
+        }
+    }
+    return out;
+}

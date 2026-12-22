@@ -1,0 +1,383 @@
+// Target expansion (hostnames, IPv4/IPv6, CIDR, ranges, target files) and port presets.
+import std.vec;
+import std.random;
+
+pub func parse_ipv4(s: str) -> Option[u32] {
+    parts = s.split(".");
+    if len(parts) != 4 {
+        return None;
+    }
+    mut value = u32(0);
+    for p in parts {
+        if len(p) == 0 || len(p) > 3 {
+            return None;
+        }
+        match parse_int(p.clone()) {
+            Some(n) => {
+                if n < 0 || n > 255 {
+                    return None;
+                }
+                value = (value << 8) | u32(n);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    return Some(value);
+}
+
+pub func format_ipv4(ip: u32) -> String {
+    a = (ip >> 24) & u32(0xff);
+    b = (ip >> 16) & u32(0xff);
+    c = (ip >> 8) & u32(0xff);
+    d = ip & u32(0xff);
+    return f"{a}.{b}.{c}.{d}";
+}
+
+func expand_cidr(spec: str) -> Result[Vec[String], String] {
+    match spec.find("/") {
+        Some(slash) => {
+            ip_str = spec.slice(0, slash).trim();
+            prefix_str = spec.slice(slash + 1, len(spec)).trim();
+            match parse_ipv4(&ip_str) {
+                Some(ip) => {
+                    match parse_int(&prefix_str) {
+                        Some(prefix) => {
+                            if prefix < 16 || prefix > 32 {
+                                return Err(f"CIDR prefix out of allowed bounds (16..32): {spec}");
+                            }
+                            mut out: Vec[String] = Vec.new();
+                            if prefix == 32 {
+                                out.push(format_ipv4(ip));
+                                return Ok(out);
+                            }
+                            host_bits = u32(32 - prefix);
+                            mask = u32(0xffffffff) << host_bits;
+                            network = ip & mask;
+                            broadcast = network | (u32(0xffffffff) >> u32(prefix));
+                            if prefix == 31 {
+                                out.push(format_ipv4(network));
+                                out.push(format_ipv4(broadcast));
+                                return Ok(out);
+                            }
+                            mut cur = network + u32(1);
+                            while cur < broadcast {
+                                out.push(format_ipv4(cur));
+                                if len(out) > 65534 {
+                                    return Err(f"CIDR expands to too many hosts: {spec}");
+                                }
+                                cur += u32(1);
+                            }
+                            return Ok(out);
+                        }
+                        None => {
+                            return Err(f"invalid CIDR prefix: {spec}");
+                        }
+                    }
+                }
+                None => {
+                    return Err(f"invalid IPv4 CIDR address: {spec}");
+                }
+            }
+        }
+        None => {
+            return Err(f"not a CIDR: {spec}");
+        }
+    }
+}
+
+func expand_range(spec: str) -> Result[Vec[String], String] {
+    match spec.find("-") {
+        Some(dash) => {
+            left = spec.slice(0, dash).trim();
+            right = spec.slice(dash + 1, len(spec)).trim();
+            match parse_ipv4(&left) {
+                Some(start_ip) => {
+                    mut end_ip = start_ip;
+                    if right.contains(".") {
+                        match parse_ipv4(&right) {
+                            Some(v) => { end_ip = v; }
+                            None => { return Err(f"invalid range end IP: {spec}"); }
+                        }
+                    } else {
+                        match parse_int(&right) {
+                            Some(last) => {
+                                if last < 0 || last > 255 {
+                                    return Err(f"invalid range end octet: {spec}");
+                                }
+                                end_ip = (start_ip & u32(0xffffff00)) | u32(last);
+                            }
+                            None => {
+                                // Likely a hostname with a hyphen; pass through unchanged.
+                                mut out: Vec[String] = Vec.new();
+                                out.push(String.from(spec));
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    if end_ip < start_ip {
+                        return Err(f"IP range end precedes start: {spec}");
+                    }
+                    if uint(end_ip - start_ip) > uint(65533) {
+                        return Err(f"IP range too large (max 65534 hosts): {spec}");
+                    }
+                    mut out: Vec[String] = Vec.new();
+                    mut cur = start_ip;
+                    while true {
+                        out.push(format_ipv4(cur));
+                        if cur == end_ip { break; }
+                        cur += u32(1);
+                    }
+                    return Ok(out);
+                }
+                None => {
+                    // Hostname with a hyphen (e.g. my-host.local).
+                    mut out: Vec[String] = Vec.new();
+                    out.push(String.from(spec));
+                    return Ok(out);
+                }
+            }
+        }
+        None => {
+            mut out: Vec[String] = Vec.new();
+            out.push(String.from(spec));
+            return Ok(out);
+        }
+    }
+}
+
+pub func expand_targets(spec: str) -> Result[Vec[String], String] {
+    if spec.trim() == "" {
+        return Err(String.from("empty target specification"));
+    }
+    mut out: Vec[String] = Vec.new();
+    for raw in spec.split(",") {
+        item = raw.trim();
+        if item == "" { continue; }
+        mut expanded: Vec[String] = Vec.new();
+        if item.contains("/") {
+            expanded = expand_cidr(&item)?;
+        } else if item.contains("-") && !item.contains(":") {
+            expanded = expand_range(&item)?;
+        } else {
+            expanded.push(item);
+        }
+        for h in expanded {
+            mut seen = false;
+            for existing in out {
+                if existing == h { seen = true; break; }
+            }
+            if !seen { out.push(h.clone()); }
+        }
+    }
+    if len(out) == 0 {
+        return Err(String.from("no valid targets found"));
+    }
+    return Ok(out);
+}
+
+pub func load_targets_file(path: str) -> Result[Vec[String], String] {
+    content = read_file(path)?;
+    mut out: Vec[String] = Vec.new();
+    for raw_line in content.split("\n") {
+        line = raw_line.trim();
+        if line == "" || line.starts_with("#") {
+            continue;
+        }
+        items = expand_targets(&line)?;
+        for h in items {
+            mut seen = false;
+            for existing in out {
+                if existing == h { seen = true; break; }
+            }
+            if !seen { out.push(h.clone()); }
+        }
+    }
+    if len(out) == 0 {
+        return Err(f"targets file '{path}' contains no targets");
+    }
+    return Ok(out);
+}
+
+func sort_unique_ports(ports: &mut Vec[u16]) -> Vec[u16] {
+    vec.sort(ports);
+    mut out: Vec[u16] = Vec.new();
+    for p in ports {
+        if len(out) == 0 || out[len(out) - 1] != p {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+pub func parse_ports(spec: str) -> Result[Vec[u16], String] {
+    if spec.trim() == "" {
+        return Err(String.from("empty port specification"));
+    }
+    if !spec.contains(",") {
+        token = spec.trim();
+        match token.find("-") {
+            Some(dash) => {
+                start_s = token.slice(0, dash).trim();
+                end_s = token.slice(dash + 1, len(token)).trim();
+                match parse_int(&start_s) {
+                    Some(start) => {
+                        match parse_int(&end_s) {
+                            Some(end) => {
+                                if start < 1 || end > 65535 || start > end {
+                                    return Err(f"port range out of bounds: {token}");
+                                }
+                                mut fast_out: Vec[u16] = Vec.new();
+                                for p in start..(end + 1) { fast_out.push(u16(p)); }
+                                return Ok(fast_out);
+                            }
+                            None => { return Err(f"invalid range end: {token}"); }
+                        }
+                    }
+                    None => { return Err(f"invalid range start: {token}"); }
+                }
+            }
+            None => {}
+        }
+    }
+    mut raw: Vec[u16] = Vec.new();
+    for part in spec.split(",") {
+        token = part.trim();
+        if token == "" {
+            return Err(f"invalid port token in '{spec}'");
+        }
+        match token.find("-") {
+            Some(dash) => {
+                start_s = token.slice(0, dash).trim();
+                end_s = token.slice(dash + 1, len(token)).trim();
+                match parse_int(&start_s) {
+                    Some(start) => {
+                        match parse_int(&end_s) {
+                            Some(end) => {
+                                if start < 1 || end > 65535 || start > end {
+                                    return Err(f"port range out of bounds: {token}");
+                                }
+                                for p in start..(end + 1) {
+                                    raw.push(u16(p));
+                                }
+                            }
+                            None => { return Err(f"invalid range end: {token}"); }
+                        }
+                    }
+                    None => { return Err(f"invalid range start: {token}"); }
+                }
+            }
+            None => {
+                match parse_int(&token) {
+                    Some(p) => {
+                        if p < 1 || p > 65535 {
+                            return Err(f"port out of range: {p}");
+                        }
+                        raw.push(u16(p));
+                    }
+                    None => { return Err(f"invalid port: {token}"); }
+                }
+            }
+        }
+    }
+    return Ok(sort_unique_ports(&mut raw));
+}
+
+pub func preset_ports(name: str) -> Result[Vec[u16], String] {
+    if name == "web" {
+        return parse_ports("80,443,3000,5000,8000,8080,8443,8888,9000");
+    }
+    if name == "db" {
+        return parse_ports("1433,3306,5432,5672,6379,9200,11211,27017");
+    }
+    if name == "infra" {
+        return parse_ports("21,22,23,25,53,110,123,143,161,389,445,587,636,993,995,2049,2375,6443");
+    }
+    if name == "common" {
+        return parse_ports("20,21,22,23,25,53,67,68,69,80,110,111,123,135,137,138,139,143,161,179,389,443,445,465,514,587,636,873,993,995,1080,1433,1521,2049,2375,2376,3000,3306,3389,5000,5432,5672,5900,6379,6443,8000,8080,8443,9090,9200,11211,27017");
+    }
+    if name == "all" {
+        return parse_ports("1-65535");
+    }
+    return Err(f"unknown preset '{name}' (use: web, db, infra, common, all)");
+}
+
+pub func exclude_ports(ports: &Vec[u16], excluded: &Vec[u16]) -> Vec[u16] {
+    if len(excluded) == 0 {
+        mut copy: Vec[u16] = Vec.new();
+        for p in ports { copy.push(p); }
+        return copy;
+    }
+    mut out: Vec[u16] = Vec.new();
+    for p in ports {
+        mut skip = false;
+        for ex in excluded {
+            if ex == p { skip = true; break; }
+        }
+        if !skip { out.push(p); }
+    }
+    return out;
+}
+
+pub func exclude_hosts(hosts: &Vec[String], excluded: &Vec[String]) -> Vec[String] {
+    if len(excluded) == 0 {
+        mut copy: Vec[String] = Vec.new();
+        for h in hosts { copy.push(h.clone()); }
+        return copy;
+    }
+    mut out: Vec[String] = Vec.new();
+    for h in hosts {
+        mut skip = false;
+        for ex in excluded {
+            if ex == h { skip = true; break; }
+        }
+        if !skip { out.push(h.clone()); }
+    }
+    return out;
+}
+
+pub func top_ports(n: int) -> Vec[u16] {
+    want = max(1, min(n, 65535));
+    mut seen: Vec[bool] = Vec.new();
+    for _ in 0..65536 { seen.push(false); }
+    base: Vec[u16] = preset_ports("common").unwrap();
+    mut count = 0;
+    for p in base {
+        if count >= want { break; }
+        idx = int(p);
+        if !seen[idx] {
+            seen[idx] = true;
+            count += 1;
+        }
+    }
+    mut cur = 1;
+    while count < want && cur <= 65535 {
+        if !seen[cur] {
+            seen[cur] = true;
+            count += 1;
+        }
+        cur += 1;
+    }
+    mut out: Vec[u16] = Vec.new();
+    for p in 1..65536 {
+        if seen[p] { out.push(u16(p)); }
+    }
+    return out;
+}
+
+pub func shuffle_ports(ports: &mut Vec[u16]) {
+    n = len(ports);
+    if n <= 1 { return; }
+    mut rng = random.from_time();
+    mut i = n - 1;
+    while i > 0 {
+        j = rng.below(i + 1);
+        if j != i {
+            tmp = ports[i];
+            ports[i] = ports[j];
+            ports[j] = tmp;
+        }
+        i -= 1;
+    }
+}

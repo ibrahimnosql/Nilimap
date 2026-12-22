@@ -1,0 +1,212 @@
+// Native RFC 1035 binary DNS packet builder and dissector over UDP (std.net).
+import std.net;
+import std.os;
+
+pub struct DnsAnswer {
+    name: String,
+    rtype: String,
+    ttl: u32,
+    rdata: String,
+}
+
+pub struct DnsWireResult {
+    ok: bool,
+    rcode: int,
+    rtt_ms: int,
+    query_bytes: int,
+    reply_bytes: int,
+    answers: Vec[DnsAnswer],
+    error: String,
+}
+
+func qtype_code(name: str) -> u16 {
+    if name == "A" || name == "a" { return u16(1); }
+    if name == "NS" || name == "ns" { return u16(2); }
+    if name == "CNAME" || name == "cname" { return u16(5); }
+    if name == "MX" || name == "mx" { return u16(15); }
+    if name == "TXT" || name == "txt" { return u16(16); }
+    if name == "AAAA" || name == "aaaa" { return u16(28); }
+    return u16(1);
+}
+
+func rtype_name(code: u16) -> String {
+    c = int(code);
+    if c == 1 { return String.from("A"); }
+    if c == 2 { return String.from("NS"); }
+    if c == 5 { return String.from("CNAME"); }
+    if c == 15 { return String.from("MX"); }
+    if c == 16 { return String.from("TXT"); }
+    if c == 28 { return String.from("AAAA"); }
+    return f"TYPE{c}";
+}
+
+func read_u16_be(data: &Vec[u8], at: int) -> u16 {
+    return u16((int(data[at]) << 8) | int(data[at + 1]));
+}
+
+func read_u32_be(data: &Vec[u8], at: int) -> u32 {
+    return (u32(data[at]) << 24) | (u32(data[at + 1]) << 16) | (u32(data[at + 2]) << 8) | u32(data[at + 3]);
+}
+
+func hex_pair(b: u8) -> String {
+    digits = "0123456789abcdef".bytes();
+    mut out = String.new();
+    out.push_char(char(digits[(int(b) >> 4) & 0xf]));
+    out.push_char(char(digits[int(b) & 0xf]));
+    return out;
+}
+
+// Decode a DNS name supporting RFC 1035 compression pointers (0xC0). Returns (name, next_offset).
+struct DecodedName {
+    name: String,
+    next: int,
+}
+
+func decode_name(data: &Vec[u8], start: int) -> DecodedName {
+    n = len(data);
+    mut out = String.new();
+    mut pos = start;
+    mut next = start;
+    mut jumped = false;
+    mut steps = 0;
+
+    while pos < n && steps < 128 {
+        steps += 1;
+        b = int(data[pos]);
+        if b == 0 {
+            if !jumped { next = pos + 1; }
+            break;
+        }
+        if (b & 0xc0) == 0xc0 {
+            if pos + 1 >= n { break; }
+            ptr = ((b & 0x3f) << 8) | int(data[pos + 1]);
+            if !jumped { next = pos + 2; jumped = true; }
+            pos = ptr;
+            continue;
+        }
+        pos += 1;
+        if len(out) > 0 { out.push("."); }
+        for _ in 0..b {
+            if pos >= n { break; }
+            out.push_char(char(data[pos]));
+            pos += 1;
+        }
+    }
+    if !jumped && next == start { next = pos; }
+    return DecodedName { name: out, next: next };
+}
+
+func build_query(domain: str, qtype: u16) -> Vec[u8] {
+    mut pkt: Vec[u8] = Vec.new();
+    // Header: ID=0x1337, Flags=0x0100 (RD=1), QDCOUNT=1, AN/NS/AR=0
+    pkt.push(u8(0x13)); pkt.push(u8(0x37));
+    pkt.push(u8(0x01)); pkt.push(u8(0x00));
+    pkt.push(u8(0x00)); pkt.push(u8(0x01));
+    for _ in 0..6 { pkt.push(u8(0)); }
+    for label in domain.split(".") {
+        if label == "" { continue; }
+        lb = label.bytes();
+        pkt.push(u8(min(len(lb), 63)));
+        for i in 0..min(len(lb), 63) { pkt.push(lb[i]); }
+    }
+    pkt.push(u8(0));
+    pkt.push(u8((int(qtype) >> 8) & 0xff));
+    pkt.push(u8(int(qtype) & 0xff));
+    // QCLASS = IN (1)
+    pkt.push(u8(0)); pkt.push(u8(1));
+    return pkt;
+}
+
+func dns_err(msg: str) -> DnsWireResult {
+    return DnsWireResult {
+        ok: false, rcode: -1, rtt_ms: 0, query_bytes: 0, reply_bytes: 0,
+        answers: Vec.new(), error: String.from(msg),
+    };
+}
+
+pub func query_udp(server: str, port: u16, domain: str, qtype_str: str, timeout_ms: i32) -> DnsWireResult {
+    qtype = qtype_code(qtype_str);
+    query = build_query(domain, qtype);
+    start = os.now_ms();
+    match net.resolve_addrs(server, port, net.Family.Any) {
+        Ok(addrs) => {
+            if len(addrs) == 0 { return dns_err("could not resolve DNS server address"); }
+            target = addrs[0].clone();
+            bind_host = if target.is_ipv6() { "::" } else { "0.0.0.0" };
+            match net.udp_bind(bind_host, u16(0)) {
+                Ok(sock) => {
+                    using s = sock {
+                        if let Err(e) = s.send_to(&query, &target, timeout_ms) {
+                            return dns_err(&e);
+                        }
+                        match s.recv_from(1024, timeout_ms) {
+                            Ok(pkt) => {
+                                rtt = max(0, os.now_ms() - start);
+                                data = pkt.data;
+                                if len(data) < 12 { return dns_err("DNS response shorter than 12-byte header"); }
+                                rcode = int(data[3]) & 0x0f;
+                                qdcount = int(read_u16_be(&data, 4));
+                                ancount = int(read_u16_be(&data, 6));
+                                mut pos = 12;
+                                for _ in 0..qdcount {
+                                    dn = decode_name(&data, pos);
+                                    pos = dn.next + 4; // skip QTYPE + QCLASS
+                                    if pos > len(data) { break; }
+                                }
+                                mut answers: Vec[DnsAnswer] = Vec.new();
+                                for _ in 0..ancount {
+                                    if pos >= len(data) { break; }
+                                    an = decode_name(&data, pos);
+                                    pos = an.next;
+                                    if pos + 10 > len(data) { break; }
+                                    rt = read_u16_be(&data, pos);
+                                    ttl = read_u32_be(&data, pos + 4);
+                                    rdlen = int(read_u16_be(&data, pos + 8));
+                                    pos += 10;
+                                    if pos + rdlen > len(data) { break; }
+                                    mut rdata = String.new();
+                                    rtc = int(rt);
+                                    if rtc == 1 && rdlen == 4 {
+                                        rdata = f"{int(data[pos])}.{int(data[pos + 1])}.{int(data[pos + 2])}.{int(data[pos + 3])}";
+                                    } else if rtc == 28 && rdlen == 16 {
+                                        mut g = 0;
+                                        while g < 16 {
+                                            if g > 0 { rdata.push(":"); }
+                                            rdata.push(hex_pair(data[pos + g]));
+                                            rdata.push(hex_pair(data[pos + g + 1]));
+                                            g += 2;
+                                        }
+                                    } else if rtc == 2 || rtc == 5 {
+                                        dn2 = decode_name(&data, pos);
+                                        rdata = dn2.name;
+                                    } else if rtc == 15 && rdlen >= 3 {
+                                        pref = int(read_u16_be(&data, pos));
+                                        mx2 = decode_name(&data, pos + 2);
+                                        rdata = f"{pref} {mx2.name}";
+                                    } else if rtc == 16 && rdlen >= 1 {
+                                        tlen = int(data[pos]);
+                                        for k in 0..min(tlen, rdlen - 1) {
+                                            rdata.push_char(char(data[pos + 1 + k]));
+                                        }
+                                    } else {
+                                        rdata = f"<{rdlen} bytes>";
+                                    }
+                                    answers.push(DnsAnswer { name: an.name, rtype: rtype_name(rt), ttl: ttl, rdata: rdata });
+                                    pos += rdlen;
+                                }
+                                return DnsWireResult {
+                                    ok: true, rcode: rcode, rtt_ms: rtt,
+                                    query_bytes: len(query), reply_bytes: len(data),
+                                    answers: answers, error: String.new(),
+                                };
+                            }
+                            Err(e) => { return dns_err(&e); }
+                        }
+                    }
+                }
+                Err(e) => { return dns_err(&e); }
+            }
+        }
+        Err(e) => { return dns_err(&e); }
+    }
+}
