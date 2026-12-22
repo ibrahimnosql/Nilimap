@@ -8,6 +8,13 @@ extern func close(fd: i32) -> i32;
 extern func poll(fds: *PollFd, count: uint, timeout_ms: i32) -> i32;
 extern func clock_gettime(clock: i32, out: *MonoTime) -> i32;
 extern func __errno_location() -> *i32;
+extern func getrlimit(resource: i32, rlim: *RLimit) -> i32;
+extern func setrlimit(resource: i32, rlim: *RLimit) -> i32;
+
+struct RLimit {
+    cur: u64,
+    max: u64,
+}
 
 struct PollFd {
     fd: i32,
@@ -28,6 +35,38 @@ EINPROGRESS = i32(115);
 ECONNREFUSED = i32(111);
 SOL_SOCKET = i32(1);
 SO_ERROR = i32(4);
+RLIMIT_NOFILE = i32(7);
+
+pub func get_fd_limit() -> int {
+    ikwid {
+        mut lim = RLimit { cur: u64(0), max: u64(0) };
+        if getrlimit(RLIMIT_NOFILE, ptr_to(lim)) != 0 {
+            return 1024;
+        }
+        return int(lim.cur);
+    }
+}
+
+pub func raise_fd_limit(wanted: int) -> int {
+    if wanted <= 0 {
+        return get_fd_limit();
+    }
+    ikwid {
+        mut lim = RLimit { cur: u64(0), max: u64(0) };
+        if getrlimit(RLIMIT_NOFILE, ptr_to(lim)) != 0 {
+            return 1024;
+        }
+        target = min(u64(wanted), lim.max);
+        if target > lim.cur {
+            lim.cur = target;
+            setrlimit(RLIMIT_NOFILE, ptr_to(lim));
+        }
+        if getrlimit(RLIMIT_NOFILE, ptr_to(lim)) != 0 {
+            return int(target);
+        }
+        return int(lim.cur);
+    }
+}
 
 // state: 0 = open, 1 = closed, 2 = filtered
 pub struct ProbeOutcome {
@@ -60,9 +99,49 @@ extern func nili_net_resolve(host: *u8, port: u16, family: i32, kind: i32, passi
 extern func nili_net_free_addresses(out: *u8);
 extern func nili_net_next_addr(item: *u8, family: *i32, address: *u8, size: *u32, host: *u8, capacity: u32, status: *i32) -> *u8;
 
+func fast_ipv4_template(host: str) -> SockTemplate {
+    parts = host.split(".");
+    if len(parts) != 4 {
+        return SockTemplate { valid: false, family: i32(0), size: u32(0), bytes: Vec.new() };
+    }
+    mut octets: Vec[u8] = Vec.new();
+    for p in parts {
+        if len(p) == 0 || len(p) > 3 {
+            return SockTemplate { valid: false, family: i32(0), size: u32(0), bytes: Vec.new() };
+        }
+        match parse_int(p.clone()) {
+            Some(n) => {
+                if n < 0 || n > 255 {
+                    return SockTemplate { valid: false, family: i32(0), size: u32(0), bytes: Vec.new() };
+                }
+                octets.push(u8(n));
+            }
+            None => {
+                return SockTemplate { valid: false, family: i32(0), size: u32(0), bytes: Vec.new() };
+            }
+        }
+    }
+    mut raw: Vec[u8] = Vec.new();
+    for _ in 0..16 { raw.push(u8(0)); }
+    // AF_INET = 2 (little-endian on Linux)
+    raw[0] = u8(2);
+    raw[1] = u8(0);
+    raw[4] = octets[0];
+    raw[5] = octets[1];
+    raw[6] = octets[2];
+    raw[7] = octets[3];
+    return SockTemplate { valid: true, family: i32(2), size: u32(16), bytes: raw };
+}
+
 pub func resolve_template(host: str, want_family: i32) -> SockTemplate {
     if host == "" || host.contains("\0") {
         return SockTemplate { valid: false, family: i32(0), size: u32(0), bytes: Vec.new() };
+    }
+    if want_family == i32(0) || want_family == i32(2) {
+        direct = fast_ipv4_template(host);
+        if direct.valid {
+            return direct;
+        }
     }
     ikwid {
         mut name = String.from(host);

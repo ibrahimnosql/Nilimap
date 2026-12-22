@@ -201,7 +201,8 @@ pub func probe_udp(host: str, port: u16, payload: str, timeout_ms: i32) -> PortR
 
 pub func scan_tcp(targets: &Vec[String], ports: &Vec[u16], cfg: &ScanConfig) -> ScanSummary {
     start = os.now_ms();
-    batch = max(1, min(cfg.batch_size, 1024));
+    fd_cap = max(32, fast_poll.get_fd_limit() - 64);
+    batch = max(1, min(cfg.batch_size, fd_cap));
     total_ports = len(ports);
     mut target_copy: Vec[String] = Vec.new();
     mut results: Vec[PortResult] = Vec.new();
@@ -394,6 +395,24 @@ pub func format_grep(summary: &ScanSummary) -> String {
             }
         }
         out.push(f"Host: {h} ()\tPorts: {port_list}\n");
+    }
+    return out;
+}
+
+// RustScan -g greppable output: 127.0.0.1 -> [22,80,443]
+pub func format_rustscan_grep(summary: &ScanSummary) -> String {
+    mut out = String.new();
+    for h in summary.targets {
+        mut open_list = String.new();
+        for r in summary.results {
+            if r.host == h && r.open {
+                if len(open_list) > 0 { open_list.push(","); }
+                open_list.push(f"{r.port}");
+            }
+        }
+        if len(open_list) > 0 {
+            out.push(f"{h} -> [{open_list}]\n");
+        }
     }
     return out;
 }

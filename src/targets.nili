@@ -1,5 +1,6 @@
 // Target expansion (hostnames, IPv4/IPv6, CIDR, ranges, target files) and port presets.
 import std.vec;
+import std.random;
 
 pub func parse_ipv4(s: str) -> Option[u32] {
     parts = s.split(".");
@@ -274,4 +275,70 @@ pub func preset_ports(name: str) -> Result[Vec[u16], String] {
         return parse_ports("1-65535");
     }
     return Err(f"unknown preset '{name}' (use: web, db, infra, common, all)");
+}
+
+pub func exclude_ports(ports: &Vec[u16], excluded: &Vec[u16]) -> Vec[u16] {
+    if len(excluded) == 0 {
+        mut copy: Vec[u16] = Vec.new();
+        for p in ports { copy.push(p); }
+        return copy;
+    }
+    mut out: Vec[u16] = Vec.new();
+    for p in ports {
+        mut skip = false;
+        for ex in excluded {
+            if ex == p { skip = true; break; }
+        }
+        if !skip { out.push(p); }
+    }
+    return out;
+}
+
+pub func exclude_hosts(hosts: &Vec[String], excluded: &Vec[String]) -> Vec[String] {
+    if len(excluded) == 0 {
+        mut copy: Vec[String] = Vec.new();
+        for h in hosts { copy.push(h.clone()); }
+        return copy;
+    }
+    mut out: Vec[String] = Vec.new();
+    for h in hosts {
+        mut skip = false;
+        for ex in excluded {
+            if ex == h { skip = true; break; }
+        }
+        if !skip { out.push(h.clone()); }
+    }
+    return out;
+}
+
+pub func top_ports(n: int) -> Vec[u16] {
+    want = max(1, min(n, 65535));
+    mut base: Vec[u16] = preset_ports("common").unwrap();
+    mut cur = 1;
+    while len(base) < want && cur <= 65535 {
+        p = u16(cur);
+        mut exists = false;
+        for existing in base {
+            if existing == p { exists = true; break; }
+        }
+        if !exists { base.push(p); }
+        cur += 1;
+    }
+    return sort_unique_ports(&mut base);
+}
+
+pub func shuffle_ports(ports: &mut Vec[u16]) {
+    n = len(ports);
+    if n <= 1 { return; }
+    mut rng = random.from_time();
+    mut i = n - 1;
+    while i > 0 {
+        j = rng.below(i + 1);
+        if j != i {
+            tmp = ports[i];
+            ports[i] = ports[j];
+            ports[j] = tmp;
+        }
+        i -= 1;
+    }
 }
