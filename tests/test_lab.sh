@@ -17,7 +17,8 @@ NILI
 "$nili" build "$tmp/lesson.nili" -o "$tmp/lesson"
 timeout 10 "$tmp/lesson" tcp > "$tmp/tcp.txt"
 timeout 10 "$tmp/lesson" http > "$tmp/wire.txt"
-python3 - "$tmp/wire.txt" "$tmp/tcp.txt" <<'PY'
+timeout 10 "$tmp/lesson" ws > "$tmp/ws.txt"
+python3 - "$tmp/wire.txt" "$tmp/tcp.txt" "$tmp/ws.txt" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -44,4 +45,22 @@ sent = '[server] SEND 5 bytes after receiving EOF'
 assert request and reply and int(request[1]) >= 3 and int(reply[1]) >= 2, trace
 assert trace.index('[client] SHUT_WR') < request.start() < trace.index(sent) < trace.index('[server] SHUT_WR') < reply.start(), trace
 print('Nilimap TCP lab: short reads and reply after client half-close')
+
+ws = Path(sys.argv[3]).read_bytes()
+before_upgrade, marker, transcript = ws.partition(b'2. [client] <- actual upgrade response:\n')
+assert marker and b'1. [client] -> HTTP Upgrade request' in before_upgrade, ws
+head, delimiter, exchange = transcript.partition(b'\r\n\r\n')
+assert delimiter, transcript
+status, *headers = head.split(b'\r\n')
+assert status == b'HTTP/1.1 101 Switching Protocols', status
+assert headers.count(b'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=') == 1, headers
+assert b'Upgrade: websocket' in headers and b'Connection: Upgrade' in headers, headers
+assert exchange.strip().splitlines() == [
+    b'3. [server] <- Text "ws-lab-ok"',
+    b'4. [client] <- Pong "ping"',
+    b'5. [client] <- Text "ws-lab-ok"',
+    b'6. [client] -> Close 1000',
+    b'7. [client] <- Close 1000',
+], exchange
+print('Nilimap WebSocket lab: real 101 upgrade, echo, Pong and closing handshake')
 PY

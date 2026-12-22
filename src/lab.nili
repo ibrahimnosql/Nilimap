@@ -101,27 +101,69 @@ func lab_http() {
     }
 }
 
+func read_upgrade_head(client: &net.TcpStream) -> Result[String, String] {
+    mut head: Vec[u8] = Vec.new();
+    while len(head) < 512 {
+        // This fixture sends no frames until the client receives the response.
+        piece = client.read_timeout(min(32, 512 - len(head)), i32(1000))?;
+        if len(piece) == 0 { return Err(String.from("EOF before the upgrade response")); }
+        for b in piece { head.push(b); }
+        n = len(head);
+        if n >= 4 && head[n - 4] == 13 && head[n - 3] == 10 && head[n - 2] == 13 && head[n - 1] == 10 {
+            return text.from_bytes(&head);
+        }
+    }
+    return Err(String.from("lab upgrade response exceeded 512 bytes"));
+}
+
 func lab_ws() {
     print("=== LIVE LAB: RFC 6455 WebSocket Framing & Masking ===");
     using listener = net.tcp_listen("127.0.0.1", u16(0)).unwrap() {
         port = listener.local_addr().port;
         using client = net.tcp_connect_timeout("127.0.0.1", port, i32(1000)).unwrap() {
-            using server = listener.accept_timeout(i32(1000)).unwrap() {
-                key = "dGhlIHNhbXBsZSBub25jZQ==";
-                accept = http.ws_accept_key(key);
-                print(f"1. [handshake] Sec-WebSocket-Accept = {accept}");
-                msg = to_bytes("ws-lab-ok");
-                http.ws_send(&client, http.WsOpcode.Text, &msg, true, i32(1000)).unwrap();
-                print("2. [client] -> masked Text frame (FIN=1, opcode=0x1, MASK=1)");
-                got = http.ws_recv(&server, i32(1000)).unwrap();
-                print(f"3. [server] <- unmasked payload: \"{text.from_bytes(&got.payload).unwrap()}\"");
-                empty: Vec[u8] = Vec.new();
-                http.ws_send(&server, http.WsOpcode.Close, &empty, false, i32(1000)).unwrap();
-                closed = http.ws_recv(&client, i32(1000)).unwrap();
-                match closed.opcode {
-                    http.WsOpcode.Close => { print("4. [client] <- received Close frame (opcode=0x8)"); }
-                    _ => { panic("unexpected opcode"); }
+            using server = http.Stream.Tcp(listener.accept_timeout(i32(1000)).unwrap()) {
+                // The fixed RFC 6455 example key makes the lab transcript reproducible.
+                request = to_bytes(f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+                client.write_all(&request, i32(1000)).unwrap();
+                print("1. [client] -> HTTP Upgrade request (RFC 6455 example key)");
+                mut reader = http.request_reader();
+                req = reader.read_stream(&server, &http.request_limits(), i32(1000)).unwrap();
+                match http.ws_handshake(&req) {
+                    http.WsHandshake.Ready(accept) => { server.ws_upgrade(&accept, i32(1000)).unwrap(); }
+                    _ => { panic("loopback WebSocket upgrade rejected"); }
                 }
+                head = read_upgrade_head(&client).unwrap();
+                if !head.starts_with("HTTP/1.1 101 ") ||
+                   !head.contains("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") {
+                    panic("unexpected WebSocket upgrade response");
+                }
+                print("2. [client] <- actual upgrade response:");
+                print(&head);
+
+                http.ws_send(&client, http.WsOpcode.Ping, &to_bytes("ping"), true, i32(1000)).unwrap();
+                http.ws_send(&client, http.WsOpcode.Text, &to_bytes("ws-lab-ok"), true, i32(1000)).unwrap();
+                msg = server.ws_recv(i32(1000)).unwrap();
+                if msg.opcode != http.WsOpcode.Text { panic("expected client Text"); }
+                print(f"3. [server] <- Text \"{text.from_bytes(&msg.payload).unwrap()}\"");
+                server.ws_send(http.WsOpcode.Text, &msg.payload, i32(1000)).unwrap();
+
+                pong = http.ws_recv(&client, i32(1000)).unwrap();
+                if pong.opcode != http.WsOpcode.Pong { panic("expected server Pong"); }
+                print(f"4. [client] <- Pong \"{text.from_bytes(&pong.payload).unwrap()}\"");
+                echo = http.ws_recv(&client, i32(1000)).unwrap();
+                if echo.opcode != http.WsOpcode.Text { panic("expected server Text"); }
+                print(f"5. [client] <- Text \"{text.from_bytes(&echo.payload).unwrap()}\"");
+
+                normal = Vec.from([u8(3), u8(232)]);
+                http.ws_send(&client, http.WsOpcode.Close, &normal, true, i32(1000)).unwrap();
+                print("6. [client] -> Close 1000");
+                closing = server.ws_recv(i32(1000)).unwrap();
+                if closing.opcode != http.WsOpcode.Close { panic("expected client Close"); }
+                server.ws_send(http.WsOpcode.Close, &closing.payload, i32(1000)).unwrap();
+                closed = http.ws_recv(&client, i32(1000)).unwrap();
+                if closed.opcode != http.WsOpcode.Close || len(closed.payload) != 2 { panic("expected server Close with a status"); }
+                code = (int(closed.payload[0]) << 8) | int(closed.payload[1]);
+                print(f"7. [client] <- Close {code}");
             }
         }
     }
